@@ -216,3 +216,41 @@ func TestRecordSetsAreNotMirroredIntoAWithdrawnShadow(t *testing.T) {
 		t.Errorf("the record set was mirrored into a terminating shadow zone: %v", err)
 	}
 }
+
+func TestRecordSetsAreMirroredIntoATerminatingShadowWithoutZoneClaims(t *testing.T) {
+	h := newHandoff(t, "p1")
+	ctx := context.Background()
+	h.createZone("p1", "com", "example.com")
+	h.admitted("p1", "com")
+	h.records.ZoneClaims = false
+
+	shadow := h.p1Shadow("com")
+	shadow.Finalizers = append(shadow.Finalizers, downstreamZoneFinalizer)
+	if err := h.downstream.Update(ctx, shadow); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.downstream.Delete(ctx, shadow); err != nil {
+		t.Fatal(err)
+	}
+	if h.p1Shadow("com").DeletionTimestamp.IsZero() {
+		t.Fatal("the zone's shadow is not terminating")
+	}
+	rs := &dnsv1alpha1.DNSRecordSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "www", UID: "p1-www"},
+		Spec: dnsv1alpha1.DNSRecordSetSpec{
+			DNSZoneRef: corev1.LocalObjectReference{Name: "com"},
+			RecordType: dnsv1alpha1.RRTypeA,
+			Records:    []dnsv1alpha1.RecordEntry{{Name: "www", A: &dnsv1alpha1.ARecordSpec{Content: "192.0.2.1"}}},
+		},
+	}
+	if err := h.client("p1").Create(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		h.reconcileRecordSet("p1", "www")
+	}
+	mirrored := client.ObjectKey{Namespace: h.shadowNamespace("p1"), Name: "www"}
+	if err := h.downstream.Get(ctx, mirrored, &dnsv1alpha1.DNSRecordSet{}); err != nil {
+		t.Errorf("without zone claims the record set was not mirrored: %v", err)
+	}
+}

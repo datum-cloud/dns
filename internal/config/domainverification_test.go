@@ -49,3 +49,21 @@ func TestDNSZoneReplicatorValidatesZoneClaims(t *testing.T) {
 		t.Error("an invalid zone claims config was accepted")
 	}
 }
+
+func TestServeBeforeVerification(t *testing.T) {
+	on, off := true, false
+	for _, tc := range []struct {
+		name    string
+		require *bool
+		want    bool
+	}{
+		{"unset", nil, false},
+		{"required", &on, false},
+		{"not required", &off, true},
+	} {
+		c := DNSZoneReplicatorControllerConfig{RequireDomainVerification: tc.require}
+		if got := c.ServeBeforeVerification(); got != tc.want {
+			t.Errorf("%s: ServeBeforeVerification() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

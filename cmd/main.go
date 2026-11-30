@@ -383,7 +383,7 @@ func main() {
 		zoneReplicator := &controller.DNSZoneReplicator{
 			DownstreamClient:        downstreamCluster.GetClient(),
 			AccountingNamespace:     serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
-			ServeBeforeVerification: !serverConfig.Controllers.DNSZoneReplicator.DomainVerificationRequired(),
+			ServeBeforeVerification: serverConfig.Controllers.DNSZoneReplicator.ServeBeforeVerification(),
 		}
 		if claims := serverConfig.Controllers.DNSZoneReplicator.ZoneClaims; claims.Enabled {
 			zoneReplicator.ZoneClaims = &controller.ZoneClaims{

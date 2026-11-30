@@ -51,6 +51,12 @@ func (c DNSZoneReplicatorControllerConfig) DomainVerificationRequired() bool {
 	return c.RequireDomainVerification == nil || *c.RequireDomainVerification
 }
 
+// ServeBeforeVerification reports whether an admitted zone serves before its
+// domain is verified.
+func (c DNSZoneReplicatorControllerConfig) ServeBeforeVerification() bool {
+	return !c.DomainVerificationRequired()
+}
+
 func (c DNSZoneReplicatorControllerConfig) Validate() error {
 	if err := c.ZoneClaims.Validate(); err != nil {
 		return err

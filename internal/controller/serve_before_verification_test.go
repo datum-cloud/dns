@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	networkingv1alpha "go.datum.net/network-services-operator/api/v1alpha"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -128,5 +130,55 @@ func TestAShadowFromBeforeTheGateWasOffKeepsServing(t *testing.T) {
 	h.reconcileZone("p1", "com")
 	if !h.shadowExists("p1", "com") {
 		t.Error("turning the gate back on removed a shadow it did not create")
+	}
+}
+
+func TestRecordSetsAreNotMirroredIntoAWithdrawnShadow(t *testing.T) {
+	h := newHandoff(t, "p1")
+	ctx := context.Background()
+	h.zones.ServeBeforeVerification = true
+	h.createZone("p1", "net", "example.net")
+	h.admitted("p1", "net")
+
+	shadow := h.p1Shadow("net")
+	shadow.Finalizers = append(shadow.Finalizers, downstreamZoneFinalizer)
+	if err := h.downstream.Update(ctx, shadow); err != nil {
+		t.Fatal(err)
+	}
+	rs := &dnsv1alpha1.DNSRecordSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "www", UID: "p1-www"},
+		Spec: dnsv1alpha1.DNSRecordSetSpec{
+			DNSZoneRef: corev1.LocalObjectReference{Name: "net"},
+			RecordType: dnsv1alpha1.RRTypeA,
+			Records:    []dnsv1alpha1.RecordEntry{{Name: "www", A: &dnsv1alpha1.ARecordSpec{Content: "192.0.2.1"}}},
+		},
+	}
+	if err := h.client("p1").Create(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		h.reconcileRecordSet("p1", "www")
+	}
+	mirrored := &dnsv1alpha1.DNSRecordSet{ObjectMeta: metav1.ObjectMeta{Namespace: h.shadowNamespace("p1"), Name: "www"}}
+	if err := h.downstream.Get(ctx, client.ObjectKeyFromObject(mirrored), mirrored); err != nil {
+		t.Fatalf("the record set was not mirrored while the zone served: %v", err)
+	}
+
+	h.zones.ServeBeforeVerification = false
+	h.reconcileZone("p1", "net")
+	if h.p1Shadow("net").DeletionTimestamp.IsZero() {
+		t.Fatal("turning the gate back on did not delete the zone's shadow")
+	}
+	if err := h.downstream.Delete(ctx, mirrored); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 3 {
+		if res := h.reconcileRecordSet("p1", "www"); res.RequeueAfter == 0 {
+			t.Errorf("record set under a withdrawn shadow does not requeue")
+		}
+	}
+	if err := h.downstream.Get(ctx, client.ObjectKeyFromObject(mirrored), &dnsv1alpha1.DNSRecordSet{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the record set was mirrored into a terminating shadow zone: %v", err)
 	}
 }

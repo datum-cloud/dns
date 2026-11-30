@@ -283,3 +283,16 @@ func TestAdmitHandsAGoneZonesNameToTheProjectsWaitingZone(t *testing.T) {
 		t.Fatalf("entries = %+v, want the second zone Active ahead of the third", entries)
 	}
 }
+
+func TestAdmitKeepsTheClaimOfAGoneZoneWhoseShadowRemains(t *testing.T) {
+	deep := claimTestZone("p1", "deep", "a.sub.example.com")
+	z, cl, _ := reservingClaims(t, map[string]bool{deep.Zone.UID: true})
+	z.ZoneServed = func(context.Context, dnsv1alpha1.ZoneClaimEntry) (bool, error) { return true, nil }
+	admitAs(t, z, deep, dnsv1alpha1.ZoneClaimActive)
+	admitAs(t, z, claimTestZone("p2", "sub", "sub.example.com"), dnsv1alpha1.ZoneClaimContested)
+
+	entries := claimSetEntries(t, cl, "example.com")
+	if len(entries) != 2 || entries[0].Zone == nil || entries[0].Zone.UID != deep.Zone.UID || entries[0].ReservedUntil != nil {
+		t.Fatalf("entries = %+v, want p1/deep still bound and unreserved", entries)
+	}
+}

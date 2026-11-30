@@ -39,7 +39,8 @@ Reasons on Programmed fall into a few buckets:
   InvalidDomain.
 - DNSZoneInUse: another zone holds the domain. With zone claims on, the
   zone retries every minute and starts serving once the other zone is
-  deleted; if the other zone is the customer's own, they can delete it.
+  deleted and any reservation of its name expires; if the other zone is
+  the customer's own, they can delete it.
 - Depends on the message: PDNSError. The same reason covers a value the
   customer typed wrong, a zone still coming up, and a backend hiccup —
   read the message, don't stop at the reason code.

@@ -75,7 +75,7 @@ func TestZoneClaimSetAtAPIServer(t *testing.T) {
 		imported.Zone.UID = ""
 		imported.PreexistingOverlap = true
 		reserved := active("old.example.com", "acme-prod", "old")
-		reserved.State, reserved.Zone = ZoneClaimReserved, nil
+		reserved.State, reserved.Zone, reserved.ReservedUntil = ZoneClaimReserved, nil, &since
 		lostZone := contested(active("lost.example.com", "acme-dev", "lost"), ZoneClaimParentClaimedByAnotherProject, "example.com")
 		lostZone.Zone = nil
 		first := active("example.com", "acme-prod", "example-com")
@@ -126,6 +126,7 @@ func TestZoneClaimSetAtAPIServer(t *testing.T) {
 		}, "blockedBy is set exactly when another project's entry blocks this one"},
 		{"active without zone", func(e *ZoneClaimEntry) { e.Zone = nil }, "an Active entry has a zone"},
 		{"reserved with zone", func(e *ZoneClaimEntry) { e.State = ZoneClaimReserved }, "a Reserved entry has no zone"},
+		{"reservedUntil with zone", func(e *ZoneClaimEntry) { e.ReservedUntil = &since }, "an entry with a zone has no reservedUntil"},
 		{"single label", func(e *ZoneClaimEntry) { e.Name = "net" }, "should match"},
 		{"no project", func(e *ZoneClaimEntry) { e.Project = nil }, "project is set exactly when the entry is not operator-seeded"},
 		{"operator-seeded with project", func(e *ZoneClaimEntry) {

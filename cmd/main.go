@@ -386,11 +386,12 @@ func main() {
 		}
 		if claims := serverConfig.Controllers.DNSZoneReplicator.ZoneClaims; claims.Enabled {
 			zoneReplicator.ZoneClaims = &controller.ZoneClaims{
-				Reader:     downstreamCluster.GetAPIReader(),
-				Writer:     downstreamCluster.GetClient(),
-				Namespace:  serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
-				MaxEntries: claims.MaxEntries,
-				Accounting: downstreamCluster.GetAPIReader(),
+				Reader:            downstreamCluster.GetAPIReader(),
+				Writer:            downstreamCluster.GetClient(),
+				Namespace:         serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
+				MaxEntries:        claims.MaxEntries,
+				ReservationPeriod: claims.ReservationPeriod.Duration,
+				Accounting:        downstreamCluster.GetAPIReader(),
 			}
 		}
 		if err := zoneReplicator.SetupWithManager(mcmgr, downstreamCluster); err != nil {

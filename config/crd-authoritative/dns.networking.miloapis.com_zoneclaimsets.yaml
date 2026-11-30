@@ -101,6 +101,12 @@ spec:
                       - ChildClaimedByAnotherProject
                       - DuplicateZoneInProject
                       type: string
+                    reservedUntil:
+                      description: |-
+                        ReservedUntil is when an entry whose zone was deleted stops holding the
+                        name for its project.
+                      format: date-time
+                      type: string
                     since:
                       description: Since is when the entry arrived or last changed
                         state.
@@ -162,6 +168,8 @@ spec:
                     rule: self.state != 'Active' || has(self.zone)
                   - message: a Reserved entry has no zone
                     rule: self.state != 'Reserved' || !has(self.zone)
+                  - message: an entry with a zone has no reservedUntil
+                    rule: '!has(self.reservedUntil) || !has(self.zone)'
                   - message: reason is set exactly when the entry is Contested
                     rule: has(self.reason) == (self.state == 'Contested')
                   - message: blockedBy is set exactly when another project's entry

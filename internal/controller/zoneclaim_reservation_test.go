@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -216,5 +218,68 @@ func TestADeletedWaitingZoneReservesNothingThroughTheControllers(t *testing.T) {
 	entries := claimSetEntries(t, h.downstream, "example.com")
 	if len(entries) != 1 || entries[0].Zone == nil || entries[0].Zone.Cluster != "p1" {
 		t.Fatalf("entries = %+v, want only p1's zone", entries)
+	}
+}
+
+func TestADeletedZoneWithASuccessorInItsProjectReservesNothing(t *testing.T) {
+	z, cl, _ := reservingClaims(t, nil)
+	one := claimTestZone("p1", "one", "example.com")
+	two := claimTestZone("p1", "two", "example.com")
+	admitAs(t, z, one, dnsv1alpha1.ZoneClaimActive)
+	admitAs(t, z, two, dnsv1alpha1.ZoneClaimContested)
+	if err := z.Release(context.Background(), one); err != nil {
+		t.Fatal(err)
+	}
+	if entries := claimSetEntries(t, cl, "example.com"); len(entries) != 1 || entries[0].Zone.UID != two.Zone.UID {
+		t.Fatalf("entries = %+v, want only the second zone", entries)
+	}
+	admitAs(t, z, two, dnsv1alpha1.ZoneClaimActive)
+	three := admitAs(t, z, claimTestZone("p1", "three", "example.com"), dnsv1alpha1.ZoneClaimContested)
+	if three.Reason != dnsv1alpha1.ZoneClaimDuplicateZoneInProject {
+		t.Errorf("third zone's reason = %s, want %s", three.Reason, dnsv1alpha1.ZoneClaimDuplicateZoneInProject)
+	}
+}
+
+func TestANewZoneDoesNotDemoteTheZoneThatTookOverItsProjectsName(t *testing.T) {
+	h := newHandoff(t, "p1")
+	clock := &claimClock{now: claimNow}
+	h.zones.ZoneClaims.now = func() metav1.Time { return clock.now }
+	h.zones.ZoneClaims.ReservationPeriod = testReservationPeriod
+	h.createZone("p1", "one", "example.com")
+	h.createZone("p1", "two", "example.com")
+	h.admitted("p1", "one")
+	h.refused("p1", "two")
+
+	h.deleteZone("p1", "one")
+	h.admitted("p1", "two")
+
+	h.createZone("p1", "three", "example.com")
+	h.refused("p1", "three")
+	entries := claimSetEntries(t, h.downstream, "example.com")
+	if len(entries) != 2 || entries[0].Zone.Name != "two" || entries[0].State != dnsv1alpha1.ZoneClaimActive {
+		t.Fatalf("entries = %+v, want two Active ahead of three", entries)
+	}
+	if !h.shadowExists("p1", "two") {
+		t.Error("p1/two lost its shadow, want it still serving")
+	}
+	if cond := apimeta.FindStatusCondition(h.zone("p1", "three").Status.Conditions, CondAccepted); cond == nil ||
+		cond.Message != "Zone default/two in this project already serves example.com." {
+		t.Errorf("three Accepted = %+v, want it refused as a duplicate of two", cond)
+	}
+}
+
+func TestAdmitHandsAGoneZonesNameToTheProjectsWaitingZone(t *testing.T) {
+	stale := claimTestZone("p1", "one", "example.com")
+	gone := map[string]bool{}
+	z, cl, _ := reservingClaims(t, gone)
+	two := claimTestZone("p1", "two", "example.com")
+	admitAs(t, z, stale, dnsv1alpha1.ZoneClaimActive)
+	admitAs(t, z, two, dnsv1alpha1.ZoneClaimContested)
+	gone[stale.Zone.UID] = true
+
+	admitAs(t, z, claimTestZone("p1", "three", "example.com"), dnsv1alpha1.ZoneClaimContested)
+	entries := claimSetEntries(t, cl, "example.com")
+	if len(entries) != 2 || entries[0].Zone.UID != two.Zone.UID || entries[0].State != dnsv1alpha1.ZoneClaimActive {
+		t.Fatalf("entries = %+v, want the second zone Active ahead of the third", entries)
 	}
 }

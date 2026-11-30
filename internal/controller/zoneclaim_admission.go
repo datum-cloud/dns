@@ -165,14 +165,19 @@ func (z *ZoneClaims) Admit(ctx context.Context, claim dnsv1alpha1.ZoneClaimEntry
 			}
 			log.FromContext(ctx).Info("releasing the claim of a zone that no longer exists",
 				"claimSet", setName, "name", entries[b].Name, "zone", entries[b].Zone)
-			var removed bool
-			entries, removed = z.release(entries, b, now)
-			switch {
-			case removed && b < i:
-				i--
-			case !removed && appended && reservedFor(entries[b], claim):
-				entries = bindReserved(slices.Delete(entries, i, i+1), b, claim)
-				i, appended = b, false
+			if !appended {
+				var removed bool
+				if entries, removed = z.release(entries, b, now); removed && b < i {
+					i--
+				}
+				continue
+			}
+			rest, removed := z.release(entries[:i], b, now)
+			if !removed && reservedFor(rest[b], claim) {
+				entries, i, appended = bindReserved(rest, b, claim), b, false
+			} else {
+				entries = append(rest, entries[i])
+				i = len(entries) - 1
 			}
 		}
 		if !exists || !apiequality.Semantic.DeepEqual(read, entries) {
@@ -255,17 +260,27 @@ func (z *ZoneClaims) Release(ctx context.Context, claim dnsv1alpha1.ZoneClaimEnt
 }
 
 // release unbinds entries[i] from its deleted zone. An Active entry keeps the
-// name for its project for ReservationPeriod; any other entry is removed, so
-// a waiting zone holds no place once it's gone.
+// name for its project for ReservationPeriod, unless another zone of the
+// project already holds the name; any other entry is removed, so a waiting
+// zone holds no place once it's gone.
 func (z *ZoneClaims) release(entries []dnsv1alpha1.ZoneClaimEntry, i int, now metav1.Time) ([]dnsv1alpha1.ZoneClaimEntry, bool) {
 	entries = slices.Clone(entries)
-	if z.ReservationPeriod <= 0 || entries[i].State != dnsv1alpha1.ZoneClaimActive {
+	if z.ReservationPeriod <= 0 || entries[i].State != dnsv1alpha1.ZoneClaimActive || heldByAnotherZone(entries, i) {
 		return slices.Delete(entries, i, i+1), true
 	}
 	until := metav1.NewTime(now.Add(z.ReservationPeriod))
 	entries[i].Zone = nil
 	entries[i].ReservedUntil = &until
 	return entries, false
+}
+
+func heldByAnotherZone(entries []dnsv1alpha1.ZoneClaimEntry, i int) bool {
+	for j, e := range entries {
+		if j != i && e.Zone != nil && e.Name == entries[i].Name && sameClaimProject(e, entries[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 func bindReserved(entries []dnsv1alpha1.ZoneClaimEntry, i int, claim dnsv1alpha1.ZoneClaimEntry) []dnsv1alpha1.ZoneClaimEntry {

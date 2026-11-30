@@ -42,7 +42,7 @@ These resolve without anyone touching anything, given time.
 | Reason | Where | What it means |
 |---|---|---|
 | `Pending` | `Accepted`, `Programmed` | No cause has been reported. The resource is still converging, or a dependency has not arrived yet. |
-| `PendingDomainVerification` | zone `Accepted` | The domain this zone serves has not completed ownership verification. Clears when verification finishes. |
+| `PendingDomainVerification` | zone `Accepted`, `Programmed` | The domain this zone serves has not completed ownership verification. Clears when verification finishes. Not set while the operator's `requireDomainVerification` is `false`. A zone served while it was `false` also reports it on `Programmed` when it goes back to `true`. |
 
 `Pending` deserves care. It is the absence of a cause, not a promise of
 progress. A record set waiting on a zone that nobody ever creates reports

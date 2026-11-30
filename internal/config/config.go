@@ -36,6 +36,29 @@ type ControllersConfig struct {
 // +k8s:deepcopy-gen=true
 type DNSZoneReplicatorControllerConfig struct {
 	ZoneClaims ZoneClaimsConfig `json:"zoneClaims"`
+
+	// RequireDomainVerification holds a zone back until its domain is
+	// verified. When false, an admitted zone is served at once, which requires
+	// zoneClaims.enabled.
+	//
+	// +default=true
+	RequireDomainVerification *bool `json:"requireDomainVerification"`
+}
+
+// DomainVerificationRequired reports whether zones wait for verification. An
+// unset value requires it.
+func (c DNSZoneReplicatorControllerConfig) DomainVerificationRequired() bool {
+	return c.RequireDomainVerification == nil || *c.RequireDomainVerification
+}
+
+func (c DNSZoneReplicatorControllerConfig) Validate() error {
+	if err := c.ZoneClaims.Validate(); err != nil {
+		return err
+	}
+	if !c.DomainVerificationRequired() && !c.ZoneClaims.Enabled {
+		return fmt.Errorf("controllers.dnsZoneReplicator.requireDomainVerification can be false only while controllers.dnsZoneReplicator.zoneClaims.enabled is true")
+	}
+	return nil
 }
 
 // ZoneClaimsConfig controls admission through claim sets, which refuse a zone

@@ -2,7 +2,8 @@
 
 Use when a zone reports PendingDomainVerification, when `dns_zones_get`
 shows `domainLinked: false`, or when a customer asks why a zone they just
-created isn't doing anything. This is the earliest gate in DNS: until the
+created isn't doing anything and it reports PendingDomainVerification.
+This is the earliest gate in DNS: until the
 customer proves they own the domain, nothing about the zone is provisioned
 at all, and every later check — programming, delegation, individual records
 — will look broken for a reason that has nothing to do with them.

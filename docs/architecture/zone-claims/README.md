@@ -307,10 +307,14 @@ never reach the backend zone that another project serves.
   immediately, and its shadow zone is annotated
   `dns.networking.miloapis.com/served-before-verification: "true"`.
 
+The annotation is set only when the shadow is created with the gate off, and
+later patches keep it. A shadow created with the gate on never gains it.
+
 With the gate on, an unverified zone whose shadow carries the annotation loses
-its shadow, so turning the gate back on stops the zones that were served while
-it was off. A shadow without the annotation is left alone, which keeps zones
-that were served before the gate existed serving.
+its shadow and reports `PendingDomainVerification` on `Accepted`, and on
+`Programmed` if that was `True`. Turning the gate back on therefore stops the
+zones that were served while it was off. A shadow without the annotation is
+left alone, which keeps zones that were served before the gate existed serving.
 
 The operator refuses to start with `requireDomainVerification: false` while
 `zoneClaims.enabled` is `false`. Serving before verification is safe only while
@@ -516,6 +520,19 @@ With the gate off, the DNS operator reads only `Domain.status.nameservers`,
 which it mirrors into `status.domainRef` for display. It never reads a `Domain`
 condition, so neither operator waits on the other.
 
+network-services-operator's `domainDelegation.enabled` setting verifies a
+`Domain` by a served, delegated zone. It depends on the gate being off, so the
+two settings change in a fixed order:
+
+- Turn `domainDelegation.enabled` on only after `requireDomainVerification` is
+  `false`.
+- Turn `domainDelegation.enabled` off before `requireDomainVerification` goes
+  back to `true`.
+
+With delegation verification on and the gate on, a zone waits for its `Domain`
+to be verified, and the `Domain` waits for the zone to be served. A customer
+who delegates without publishing the TXT record waits forever.
+
 ## Configuration
 
 Fields on the `DNSOperator` server config. Every default keeps the behavior from
@@ -536,6 +553,7 @@ An environment turns the settings on in this order:
 2. `zoneClaims.reservationPeriod` and `grants.enabled`.
 3. `requireDomainVerification: false`, following
    [Turning off the verification gate](#turning-off-the-verification-gate).
+4. network-services-operator's `domainDelegation.enabled`.
 
 ## Turning off the verification gate
 
@@ -547,8 +565,10 @@ An environment turns the settings on in this order:
    They answer for that domain as soon as the gate goes off, and whoever owns
    the zone is verified by delegation.
 4. Set `requireDomainVerification: false`.
+5. Turn on network-services-operator's `domainDelegation.enabled`.
 
-To roll back, set it to `true`. Zones served while the gate was off and still
+To roll back, turn off `domainDelegation.enabled` first, then set
+`requireDomainVerification` to `true`. Zones served while the gate was off and still
 unverified stop serving. Claim sets are valid in both modes. To turn claim sets
 off as well, turn the gate back on first.
 

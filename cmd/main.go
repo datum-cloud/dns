@@ -189,7 +189,7 @@ func main() {
 	// Ensure defaults are applied even if the decoded config was empty/partial.
 	// (The scheme defaulting may already have done this, but this makes it explicit.)
 	config.SetObjectDefaults_DNSOperator(&serverConfig)
-	if err := serverConfig.Controllers.DNSZoneReplicator.ZoneClaims.Validate(); err != nil {
+	if err := serverConfig.Controllers.DNSZoneReplicator.Validate(); err != nil {
 		setupLog.Error(err, "invalid server config")
 		os.Exit(1)
 	}
@@ -381,8 +381,9 @@ func main() {
 			os.Exit(1)
 		}
 		zoneReplicator := &controller.DNSZoneReplicator{
-			DownstreamClient:    downstreamCluster.GetClient(),
-			AccountingNamespace: serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
+			DownstreamClient:        downstreamCluster.GetClient(),
+			AccountingNamespace:     serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
+			ServeBeforeVerification: !serverConfig.Controllers.DNSZoneReplicator.DomainVerificationRequired(),
 		}
 		if claims := serverConfig.Controllers.DNSZoneReplicator.ZoneClaims; claims.Enabled {
 			zoneReplicator.ZoneClaims = &controller.ZoneClaims{

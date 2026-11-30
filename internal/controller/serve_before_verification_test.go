@@ -12,6 +12,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
 )
@@ -95,6 +96,39 @@ func TestARefusedZoneDoesNotServeWhileTheGateIsOff(t *testing.T) {
 
 	h.admitted("p1", "apex")
 	h.refused("p2", "sub")
+}
+
+func TestAZoneDemotedWhileCreatingItsShadowWithdrawsWhileTheGateIsOff(t *testing.T) {
+	h := newHandoff(t, "p1", "p2")
+	h.zones.ServeBeforeVerification = true
+	h.createZone("p1", "apex", "example.net")
+	h.createZone("p2", "sub", "sub.example.net")
+	h.createZone("p1", "deep", "a.sub.example.net")
+	h.admitted("p1", "apex")
+	h.refused("p2", "sub")
+
+	raced := false
+	racing := interceptor.NewClient(h.downstream.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*dnsv1alpha1.DNSZone); ok && obj.GetName() == "deep" && !raced {
+				raced = true
+				h.deleteZone("p1", "apex")
+				h.reconcileZone("p2", "sub")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	h.zones.DownstreamClient = racing
+	h.zones.ZoneClaims.Reader = racing
+	h.zones.ZoneClaims.Writer = racing
+
+	h.reconcileZone("p1", "deep")
+	if !raced {
+		t.Fatal("p1/deep never created its shadow")
+	}
+	if h.shadowExists("p1", "deep") && h.shadowExists("p2", "sub") {
+		t.Error("p1 and p2 both serve overlapping names")
+	}
 }
 
 func TestTurningTheGateBackOnStopsOnlyZonesServedBeforeVerification(t *testing.T) {

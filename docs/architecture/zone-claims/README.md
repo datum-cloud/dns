@@ -308,13 +308,24 @@ never reach the backend zone that another project serves.
   `dns.networking.miloapis.com/served-before-verification: "true"`.
 
 The annotation is set only when the shadow is created with the gate off, and
-later patches keep it. A shadow created with the gate on never gains it.
+patches with the gate off keep it. A shadow created with the gate on never
+gains it. With the gate on, the shadow is patched only once the zone's domain
+is verified, and that patch clears the annotation, so a verified zone is
+treated like one created with the gate on if its domain later lapses.
 
 With the gate on, an unverified zone whose shadow carries the annotation loses
 its shadow and reports `PendingDomainVerification` on `Accepted`, and on
-`Programmed` if that was `True`. Turning the gate back on therefore stops the
-zones that were served while it was off. A shadow without the annotation is
-left alone, which keeps zones that were served before the gate existed serving.
+`Programmed` if that was `True`. This also happens when admission doesn't
+admit the zone, such as while it waits for another project's zone to stop
+serving. Turning the gate back on therefore stops the zones that were served
+while it was off. A shadow without the annotation is left alone, which keeps
+zones that were served before the gate existed serving.
+
+While a shadow that carries the annotation is terminating, the record set
+replicator doesn't mirror record sets into it, even with `zoneClaims.enabled`
+off, so the shadow's finalizer can finish and the backend zone stops serving.
+Rolling back to the defaults, with the gate on and claim sets off, therefore
+still stops every unverified zone served while the gate was off.
 
 The operator refuses to start with `requireDomainVerification: false` while
 `zoneClaims.enabled` is `false`. Serving before verification is safe only while

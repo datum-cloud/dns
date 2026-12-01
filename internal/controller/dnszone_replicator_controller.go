@@ -236,6 +236,9 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		res, ok, cerr := r.admitZoneClaim(ctx, upstreamCl.GetClient(), strategy, eventClient, string(req.ClusterName), &upstream, serving)
 		if cerr != nil || !ok {
+			if cerr == nil {
+				cerr = r.withdrawUnverifiedShadow(ctx, upstreamCl.GetClient(), strategy, &upstream)
+			}
 			return res, cerr
 		}
 		// A release or a dropped claim can demote this zone without touching it.
@@ -462,8 +465,8 @@ func (r *DNSZoneReplicator) ensureDownstreamZone(ctx context.Context, strategy d
 		if !shadow.DeletionTimestamp.IsZero() {
 			return errDownstreamTerminating
 		}
-		servedBeforeVerification := isServedBeforeVerification(&shadow) ||
-			(shadow.ResourceVersion == "" && r.ServeBeforeVerification)
+		servedBeforeVerification := r.ServeBeforeVerification &&
+			(isServedBeforeVerification(&shadow) || shadow.ResourceVersion == "")
 		shadow.Annotations = md.Annotations
 		if servedBeforeVerification {
 			shadow.Annotations = maps.Clone(md.Annotations)
@@ -979,6 +982,18 @@ func (r *DNSZoneReplicator) ensureDomainRef(ctx context.Context, c client.Client
 
 func isServedBeforeVerification(shadow *dnsv1alpha1.DNSZone) bool {
 	return shadow.Annotations[servedBeforeVerificationAnnotation] == "true"
+}
+
+func (r *DNSZoneReplicator) withdrawUnverifiedShadow(ctx context.Context, c client.Client, strategy downstreamclient.ResourceStrategy, upstream *dnsv1alpha1.DNSZone) error {
+	if r.ServeBeforeVerification {
+		return nil
+	}
+	verified, err := r.isDomainVerified(ctx, c, upstream.Namespace, upstream.Spec.DomainName)
+	if err != nil || verified {
+		return err
+	}
+	_, err = r.deleteShadowServedBeforeVerification(ctx, strategy, upstream)
+	return err
 }
 
 // deleteShadowServedBeforeVerification deletes the zone's shadow when it carries

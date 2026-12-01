@@ -25,7 +25,10 @@ func checkDownstreamNamespace(ctx context.Context, c client.Client, name string)
 	return nil
 }
 
-func checkDownstreamZone(ctx context.Context, c client.Client, strategy downstreamclient.ResourceStrategy, zone *dnsv1alpha1.DNSZone) error {
+// checkDownstreamZone reports errDownstreamTerminating when the zone's shadow is
+// terminating and either anyShadow is set or the shadow was served before
+// verification.
+func checkDownstreamZone(ctx context.Context, c client.Client, strategy downstreamclient.ResourceStrategy, zone *dnsv1alpha1.DNSZone, anyShadow bool) error {
 	md, err := strategy.ObjectMetaFromUpstreamObject(ctx, zone)
 	if err != nil {
 		return err
@@ -34,7 +37,7 @@ func checkDownstreamZone(ctx context.Context, c client.Client, strategy downstre
 	if err := c.Get(ctx, client.ObjectKey{Namespace: md.Namespace, Name: md.Name}, &shadow); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if !shadow.DeletionTimestamp.IsZero() {
+	if !shadow.DeletionTimestamp.IsZero() && (anyShadow || isServedBeforeVerification(&shadow)) {
 		return errDownstreamTerminating
 	}
 	return nil

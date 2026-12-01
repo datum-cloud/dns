@@ -143,8 +143,39 @@ func TestTurningTheGateBackOnStopsOnlyZonesServedBeforeVerification(t *testing.T
 	h.zones.ServeBeforeVerification = false
 	h.pendingVerification("p1", "net")
 	h.admitted("p1", "com")
-	if !isServedBeforeVerification(h.p1Shadow("com")) {
-		t.Error("a patch with the gate on dropped the served-before-verification annotation")
+	if isServedBeforeVerification(h.p1Shadow("com")) {
+		t.Error("a verified zone kept the served-before-verification annotation after serving with the gate on")
+	}
+}
+
+func TestAZoneVerifiedAfterTheGateReturnsKeepsItsShadowOnALapse(t *testing.T) {
+	h := newHandoff(t, "p1")
+	h.zones.ServeBeforeVerification = true
+	h.createZone("p1", "apex", "example.com")
+	h.admitted("p1", "apex")
+
+	h.zones.ServeBeforeVerification = false
+	h.admitted("p1", "apex")
+	h.unverify("p1", "example.com")
+	h.reconcileZone("p1", "apex")
+	if !h.shadowExists("p1", "apex") {
+		t.Error("a zone that served verified with the gate on lost its shadow when its domain lapsed")
+	}
+}
+
+func TestAZoneWaitingOnAnotherProjectStopsServingUnverifiedWhenTheGateReturns(t *testing.T) {
+	h := newHandoff(t, "p1", "p2")
+	h.zones.ServeBeforeVerification = true
+	h.createZone("p1", "net", "example.net")
+	h.createZone("p2", "sub", "sub.example.net")
+	h.admitted("p1", "net")
+	h.refused("p2", "sub")
+	delete(h.mgr.clusters, "p2")
+
+	h.zones.ServeBeforeVerification = false
+	h.reconcileZone("p1", "net")
+	if h.shadowExists("p1", "net") {
+		t.Error("an unverified zone waiting on another project's zone kept its shadow after the gate returned")
 	}
 }
 
@@ -252,5 +283,54 @@ func TestRecordSetsAreMirroredIntoATerminatingShadowWithoutZoneClaims(t *testing
 	mirrored := client.ObjectKey{Namespace: h.shadowNamespace("p1"), Name: "www"}
 	if err := h.downstream.Get(ctx, mirrored, &dnsv1alpha1.DNSRecordSet{}); err != nil {
 		t.Errorf("without zone claims the record set was not mirrored: %v", err)
+	}
+}
+
+func TestRecordSetsAreNotMirroredIntoAWithdrawnShadowAfterReturningToDefaults(t *testing.T) {
+	h := newHandoff(t, "p1")
+	ctx := context.Background()
+	h.zones.ServeBeforeVerification = true
+	h.createZone("p1", "net", "example.net")
+	h.admitted("p1", "net")
+
+	shadow := h.p1Shadow("net")
+	shadow.Finalizers = append(shadow.Finalizers, downstreamZoneFinalizer)
+	if err := h.downstream.Update(ctx, shadow); err != nil {
+		t.Fatal(err)
+	}
+	rs := &dnsv1alpha1.DNSRecordSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "www", UID: "p1-www"},
+		Spec: dnsv1alpha1.DNSRecordSetSpec{
+			DNSZoneRef: corev1.LocalObjectReference{Name: "net"},
+			RecordType: dnsv1alpha1.RRTypeA,
+			Records:    []dnsv1alpha1.RecordEntry{{Name: "www", A: &dnsv1alpha1.ARecordSpec{Content: "192.0.2.1"}}},
+		},
+	}
+	if err := h.client("p1").Create(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		h.reconcileRecordSet("p1", "www")
+	}
+	mirrored := &dnsv1alpha1.DNSRecordSet{ObjectMeta: metav1.ObjectMeta{Namespace: h.shadowNamespace("p1"), Name: "www"}}
+	if err := h.downstream.Get(ctx, client.ObjectKeyFromObject(mirrored), mirrored); err != nil {
+		t.Fatalf("the record set was not mirrored while the zone served: %v", err)
+	}
+
+	h.zones.ServeBeforeVerification = false
+	h.zones.ZoneClaims = nil
+	h.records.ZoneClaims = false
+	h.reconcileZone("p1", "net")
+	if h.p1Shadow("net").DeletionTimestamp.IsZero() {
+		t.Fatal("returning to the defaults did not delete the unverified zone's shadow")
+	}
+	if err := h.downstream.Delete(ctx, mirrored); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		h.reconcileRecordSet("p1", "www")
+	}
+	if err := h.downstream.Get(ctx, client.ObjectKeyFromObject(mirrored), &dnsv1alpha1.DNSRecordSet{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the record set was mirrored back into the withdrawn shadow, so its finalizer never finishes: %v", err)
 	}
 }

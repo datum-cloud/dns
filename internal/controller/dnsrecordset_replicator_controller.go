@@ -170,13 +170,11 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 		}
 		// Continue with downstream processing - don't return early
 	}
-	if r.ZoneClaims {
-		if err := checkDownstreamZone(ctx, r.DownstreamClient, strategy, &zone); errors.Is(err, errDownstreamTerminating) {
-			lg.V(1).Info("downstream DNSZone is terminating; skipping downstream programming", "dnsZone", zone.Name)
-			return ctrl.Result{RequeueAfter: time.Minute}, nil
-		} else if err != nil {
-			return ctrl.Result{}, err
-		}
+	if err := checkDownstreamZone(ctx, r.DownstreamClient, strategy, &zone, r.ZoneClaims); errors.Is(err, errDownstreamTerminating) {
+		lg.V(1).Info("downstream DNSZone is terminating; skipping downstream programming", "dnsZone", zone.Name)
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	} else if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Ensure the downstream recordset object mirrors the upstream spec

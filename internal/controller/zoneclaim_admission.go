@@ -292,7 +292,7 @@ func bindReserved(entries []dnsv1alpha1.ZoneClaimEntry, i int, claim dnsv1alpha1
 }
 
 func reservedFor(e, claim dnsv1alpha1.ZoneClaimEntry) bool {
-	return e.Zone == nil && !e.OperatorSeeded && e.Name == claim.Name && sameClaimProject(e, claim)
+	return e.Zone == nil && e.ReservedUntil != nil && e.Name == claim.Name && sameClaimProject(e, claim)
 }
 
 func dropExpiredReservations(entries []dnsv1alpha1.ZoneClaimEntry, now metav1.Time) []dnsv1alpha1.ZoneClaimEntry {

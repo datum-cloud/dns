@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -307,7 +308,9 @@ func zoneClaimMessage(e dnsv1alpha1.ZoneClaimEntry, blocker *dnsv1alpha1.ZoneCla
 // recording why on the zone. The refusal is recorded before the shadow is
 // deleted so the record set replicator stops recreating the shadow's record
 // sets.
-func (r *DNSZoneReplicator) admitZoneClaim(ctx context.Context, c client.Client, strategy downstreamclient.ResourceStrategy, events EventClient, cluster string, upstream *dnsv1alpha1.DNSZone) (ctrl.Result, bool, error) {
+// A zone already serving keeps serving when another project's overlapping zone
+// is still served: only a zone not yet serving waits for it.
+func (r *DNSZoneReplicator) admitZoneClaim(ctx context.Context, c client.Client, strategy downstreamclient.ResourceStrategy, events EventClient, cluster string, upstream *dnsv1alpha1.DNSZone, serving bool) (ctrl.Result, bool, error) {
 	entry, blocker, err := r.ZoneClaims.Admit(ctx, zoneClaimFor(cluster, upstream))
 	switch {
 	case errors.Is(err, errInvalidDomain):
@@ -319,6 +322,10 @@ func (r *DNSZoneReplicator) admitZoneClaim(ctx context.Context, c client.Client,
 	case errors.Is(err, errClaimSetFull):
 		msg := fmt.Sprintf("The claim set for %s holds its maximum number of zones.", upstream.Spec.DomainName)
 		return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, false, r.refuseZone(ctx, c, events, upstream, ReasonClaimSetFull, msg)
+	case errors.Is(err, errStillServed) && serving:
+		log.FromContext(ctx).Info("keeping a serving zone admitted while an overlapping zone of another project is still served",
+			"zone", upstream.Name, "overlapping", blocker.Name)
+		return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, true, nil
 	case errors.Is(err, errStillServed):
 		msg := fmt.Sprintf("Waiting for another project's zone for %s to stop serving.", blocker.Name)
 		_, err := r.patchNotReady(ctx, c, upstream, ReasonPendingPreviousZoneRemoval, msg)
@@ -420,9 +427,27 @@ func (r *DNSZoneReplicator) zoneGone(ctx context.Context, entry dnsv1alpha1.Zone
 	return normalizeDomainName(current.Spec.DomainName) != entry.Name, nil
 }
 
+func (r *DNSZoneReplicator) shadowExists(ctx context.Context, strategy downstreamclient.ResourceStrategy, upstream *dnsv1alpha1.DNSZone) (bool, error) {
+	md, err := strategy.ObjectMetaFromUpstreamObject(ctx, upstream)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	err = r.ZoneClaims.Reader.Get(ctx, client.ObjectKey{Namespace: md.Namespace, Name: md.Name}, &dnsv1alpha1.DNSZone{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (r *DNSZoneReplicator) zoneServed(ctx context.Context, entry dnsv1alpha1.ZoneClaimEntry) (bool, error) {
 	zone := *entry.Zone
 	cl, err := r.mgr.GetCluster(ctx, multicluster.ClusterName(zone.Cluster))
+	if errors.Is(err, multicluster.ErrClusterNotFound) {
+		return r.mappedShadowExists(ctx, entry)
+	}
 	if err != nil {
 		log.FromContext(ctx).V(1).Info("cannot reach the cluster of an overlapping zone; assuming it is still served", "zone", zone, "error", err.Error())
 		return true, nil
@@ -454,4 +479,37 @@ func zoneRefused(zone *dnsv1alpha1.DNSZone) bool {
 		return false
 	}
 	return accepted.Reason == ReasonDNSZoneInUse
+}
+
+// mappedShadowExists looks for the shadow of entry's zone in the
+// authoritative cluster by the owner metadata on the namespaces mapped there,
+// for a zone whose cluster the manager doesn't know. Any doubt counts as
+// served.
+func (r *DNSZoneReplicator) mappedShadowExists(ctx context.Context, entry dnsv1alpha1.ZoneClaimEntry) (bool, error) {
+	zone := *entry.Zone
+	var namespaces corev1.NamespaceList
+	if err := r.ZoneClaims.Reader.List(ctx, &namespaces); err != nil {
+		log.FromContext(ctx).V(1).Info("cannot list mapped namespaces; assuming an overlapping zone is still served", "zone", zone, "error", err.Error())
+		return true, nil
+	}
+	want := mappedZoneOwner("cluster-"+strings.ReplaceAll(strings.TrimPrefix(zone.Cluster, "/"), "/", "_"), zone.Namespace, zone.Name)
+	for i := range namespaces.Items {
+		owner := mappedNamespaceOwner(&namespaces.Items[i])
+		if owner == nil || mappedZoneOwner(owner[downstreamclient.UpstreamOwnerClusterNameAnnotation], owner[downstreamclient.UpstreamOwnerNamespaceAnnotation], zone.Name) != want {
+			continue
+		}
+		var shadow dnsv1alpha1.DNSZone
+		err := r.ZoneClaims.Reader.Get(ctx, client.ObjectKey{Namespace: namespaces.Items[i].Name, Name: zone.Name}, &shadow)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			log.FromContext(ctx).V(1).Info("cannot read a mapped shadow; assuming an overlapping zone is still served", "zone", zone, "error", err.Error())
+			return true, nil
+		}
+		if normalizeDomainName(shadow.Spec.DomainName) == entry.Name {
+			return true, nil
+		}
+	}
+	return false, nil
 }

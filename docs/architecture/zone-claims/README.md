@@ -238,25 +238,30 @@ holds the name:
    kept, so no other project serves an overlapping name beside the orphaned
    shadow.
 6. Act on the entry's state:
-   - `Active`: check every other entry in the set that isn't `Active`, belongs
-     to another project, is bound to a zone, and has the same name, a parent,
-     or a child. If any of those zones still has a shadow zone, read with the
-     uncached reader, report `Accepted=False` with reason
-     `PendingPreviousZoneRemoval` and retry every 10 seconds. Otherwise,
-     continue to `ensureDomain`, `ensureDomainRef`, the verification gate if
-     it's enabled, and `ensureDownstreamZone`.
+   - `Active`: if the zone has no shadow zone yet, check every other entry in
+     the set that isn't `Active`, belongs to another project, is bound to a
+     zone, and has the same name, a parent, or a child. If any of those zones
+     still has a shadow zone, read with the uncached reader, report
+     `Accepted=False` with reason `PendingPreviousZoneRemoval` and retry every
+     10 seconds. A zone that already has a shadow zone keeps it: the other
+     zone lost its claim and withdraws its own shadow. When the other zone's
+     project isn't known to the manager, its shadow is looked up in the
+     authoritative cluster by the owner metadata on the mapped namespaces, so
+     a deleted project's entry doesn't hold the name back. Otherwise, continue
+     to `ensureDomain`, `ensureDomainRef`, the verification gate if it's
+     enabled, and `ensureDownstreamZone`.
    - `Contested`: set `Accepted=False` and `Programmed=False`, and delete the
      shadow zone if one exists. Once the uncached reader confirms the shadow
      is gone, delete the zone's own exact-name accounting ConfigMap, if the
      zone owns it, so the zone now `Active` for the name can take it. Stop.
 
 After `ensureDownstreamZone` creates or updates the shadow, the reconcile runs
-admission again. If the entry is no longer `Active`, or an overlapping zone
-of another project now has a shadow, it deletes the shadow it just wrote and
-reports the refusal or the wait. A zone that loses its claim withdraws its
-shadow on its own next reconcile. Admission and the shadow write aren't
-atomic, so this narrows the window in which two projects serve overlapping
-names to the time between the shadow write and the second check.
+admission again. If the entry is no longer `Active`, or the shadow was just
+created and an overlapping zone of another project now has a shadow, it deletes
+the shadow and reports the refusal or the wait. A zone that loses its claim
+withdraws its shadow on its own next reconcile. Admission and the shadow write
+aren't atomic, so this narrows the window in which two projects serve
+overlapping names to the time between the shadow write and the second check.
 
 The backend identifies a zone only by name: `EnsureZone` does nothing if the
 name exists, and deleting a shadow deletes the backend zone by name. The
@@ -342,7 +347,7 @@ Other `Accepted=False` reasons from admission:
 |--------|---------|
 | `InvalidDomain` | The zone's name is a public suffix and has no registered domain. |
 | `ClaimSetFull` | The registered domain's claim set is at `zoneClaims.maxEntries`, or the domain has more accounting records and platform-declared zones than `zoneClaims.maxEntries` and can't be imported. Raise `maxEntries`, up to 1024. |
-| `PendingPreviousZoneRemoval` | The zone's entry is `Active`, and an overlapping zone of another project that lost its claim still has a shadow zone. |
+| `PendingPreviousZoneRemoval` | The zone's entry is `Active` and it has no shadow zone yet, and an overlapping zone of another project that lost its claim still has a shadow zone. |
 | `PendingDomainVerification` | The gate is on and no covering `Domain` is `Verified`. |
 
 ## Grants

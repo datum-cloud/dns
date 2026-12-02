@@ -354,7 +354,7 @@ func TestZoneServedUnlessTheShadowIsDefinitelyGone(t *testing.T) {
 		{"shadow serves another name", entry("b.example.com", "p1", "default", "apex"), false},
 		{"no shadow", entry("example.com", "p1", "default", "other"), false},
 		{"namespace gone", entry("example.com", "p1", "gone", "apex"), false},
-		{"cluster unreachable", entry("example.com", "p9", "default", "apex"), true},
+		{"unknown cluster with no shadow", entry("example.com", "p9", "default", "apex"), false},
 	} {
 		got, err := h.zones.zoneServed(ctx, tc.entry)
 		if err != nil {
@@ -486,4 +486,76 @@ func TestZoneServedReadsTheShadowUncached(t *testing.T) {
 	if !served {
 		t.Error("a shadow missing from the cache is read as gone")
 	}
+}
+
+func TestZoneServedFindsTheShadowOfAProjectTheManagerDoesNotKnow(t *testing.T) {
+	h := newHandoff(t, "p1")
+	h.createZone("p1", "apex", "example.com")
+	h.admitted("p1", "apex")
+	delete(h.mgr.clusters, "p1")
+
+	served, err := h.zones.zoneServed(context.Background(), dnsv1alpha1.ZoneClaimEntry{Name: "example.com", Zone: &dnsv1alpha1.ZoneClaimZone{Cluster: "p1", Namespace: "default", Name: "apex"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !served {
+		t.Error("a shadow left by a project the manager no longer knows counts as gone")
+	}
+	served, err = h.zones.zoneServed(context.Background(), dnsv1alpha1.ZoneClaimEntry{Name: "b.example.com", Zone: &dnsv1alpha1.ZoneClaimZone{Cluster: "p1", Namespace: "default", Name: "apex"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if served {
+		t.Error("a shadow of a project the manager no longer knows counts as serving a name it doesn't serve")
+	}
+}
+
+func TestAServingZoneKeepsItsShadowWhenAnOverlappingZoneStartsServing(t *testing.T) {
+	h := newHandoff(t, "p1", "p2")
+	h.createZone("p1", "apex", "example.com")
+	h.admitted("p1", "apex")
+	h.createZone("p2", "c", "example.com")
+	h.refused("p2", "c")
+
+	real := h.zones.ZoneClaims.ZoneServed
+	calls := 0
+	h.zones.ZoneClaims.ZoneServed = func(ctx context.Context, entry dnsv1alpha1.ZoneClaimEntry) (bool, error) {
+		if entry.Zone.Cluster != "p2" {
+			return real(ctx, entry)
+		}
+		calls++
+		return calls > 1, nil
+	}
+	h.reconcileZone("p1", "apex")
+	if calls < 2 {
+		t.Fatalf("the overlapping zone was checked %d times, want both admissions", calls)
+	}
+	if !h.shadowExists("p1", "apex") {
+		t.Fatal("p1/apex lost its shadow to another project's zone that started serving")
+	}
+	if cond := apimeta.FindStatusCondition(h.zone("p1", "apex").Status.Conditions, CondAccepted); cond != nil && cond.Reason == ReasonPendingPreviousZoneRemoval {
+		t.Errorf("p1/apex Accepted = %+v, want it still admitted", cond)
+	}
+}
+
+func TestADeletedProjectsZoneDoesNotHoldTheOwnerBack(t *testing.T) {
+	h := newHandoff(t, "p1", "p2")
+	ctx := context.Background()
+	h.createZone("p1", "apex", "example.com")
+	h.admitted("p1", "apex")
+	h.createZone("p2", "c", "example.com")
+	h.refused("p2", "c")
+	z := h.zone("p2", "c")
+	z.Finalizers = nil
+	if err := h.client("p2").Update(ctx, z); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.client("p2").Delete(ctx, z); err != nil {
+		t.Fatal(err)
+	}
+	delete(h.mgr.clusters, "p2")
+
+	h.admitted("p1", "apex")
+	h.createZone("p1", "shop", "shop.example.com")
+	h.admitted("p1", "shop")
 }

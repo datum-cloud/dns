@@ -64,7 +64,7 @@ func newRefusalFixture(t *testing.T, claims *ZoneClaims, name, domain string) re
 
 func (f refusalFixture) admit(t *testing.T) (bool, time.Duration) {
 	t.Helper()
-	got, ok, err := f.r.admitZoneClaim(context.Background(), f.upstream, f.strategy, nil, "p1", f.zone)
+	got, ok, err := f.r.admitZoneClaim(context.Background(), f.upstream, f.strategy, nil, "p1", f.zone, false)
 	if err != nil {
 		t.Fatal(err)
 	}

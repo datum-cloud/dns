@@ -308,8 +308,9 @@ func zoneClaimMessage(e dnsv1alpha1.ZoneClaimEntry, blocker *dnsv1alpha1.ZoneCla
 // recording why on the zone. The refusal is recorded before the shadow is
 // deleted so the record set replicator stops recreating the shadow's record
 // sets.
-// A zone already serving keeps serving when another project's overlapping zone
-// is still served: only a zone not yet serving waits for it.
+// A zone whose shadow its provider already programmed keeps serving when
+// another project's overlapping zone is still served: only a zone not yet
+// serving waits for it.
 func (r *DNSZoneReplicator) admitZoneClaim(ctx context.Context, c client.Client, strategy downstreamclient.ResourceStrategy, events EventClient, cluster string, upstream *dnsv1alpha1.DNSZone, serving bool) (ctrl.Result, bool, error) {
 	entry, blocker, err := r.ZoneClaims.Admit(ctx, zoneClaimFor(cluster, upstream))
 	switch {
@@ -328,7 +329,10 @@ func (r *DNSZoneReplicator) admitZoneClaim(ctx context.Context, c client.Client,
 		return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, true, nil
 	case errors.Is(err, errStillServed):
 		msg := fmt.Sprintf("Waiting for another project's zone for %s to stop serving.", blocker.Name)
-		_, err := r.patchNotReady(ctx, c, upstream, ReasonPendingPreviousZoneRemoval, msg)
+		if _, err := r.patchNotReady(ctx, c, upstream, ReasonPendingPreviousZoneRemoval, msg); err != nil {
+			return ctrl.Result{}, false, err
+		}
+		_, err := r.deleteShadowZone(ctx, strategy, upstream)
 		return ctrl.Result{RequeueAfter: zoneWithdrawalRetryInterval}, false, err
 	case err != nil:
 		return ctrl.Result{}, false, err
@@ -427,7 +431,9 @@ func (r *DNSZoneReplicator) zoneGone(ctx context.Context, entry dnsv1alpha1.Zone
 	return normalizeDomainName(current.Spec.DomainName) != entry.Name, nil
 }
 
-func (r *DNSZoneReplicator) shadowExists(ctx context.Context, strategy downstreamclient.ResourceStrategy, upstream *dnsv1alpha1.DNSZone) (bool, error) {
+// shadowServing reports whether upstream's shadow is programmed by its
+// provider. A shadow that exists but isn't programmed yet doesn't serve.
+func (r *DNSZoneReplicator) shadowServing(ctx context.Context, strategy downstreamclient.ResourceStrategy, upstream *dnsv1alpha1.DNSZone) (bool, error) {
 	md, err := strategy.ObjectMetaFromUpstreamObject(ctx, upstream)
 	if apierrors.IsNotFound(err) {
 		return false, nil
@@ -435,11 +441,15 @@ func (r *DNSZoneReplicator) shadowExists(ctx context.Context, strategy downstrea
 	if err != nil {
 		return false, err
 	}
-	err = r.ZoneClaims.Reader.Get(ctx, client.ObjectKey{Namespace: md.Namespace, Name: md.Name}, &dnsv1alpha1.DNSZone{})
+	var shadow dnsv1alpha1.DNSZone
+	err = r.ZoneClaims.Reader.Get(ctx, client.ObjectKey{Namespace: md.Namespace, Name: md.Name}, &shadow)
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	return shadow.DeletionTimestamp.IsZero() && apimeta.IsStatusConditionTrue(shadow.Status.Conditions, CondProgrammed), nil
 }
 
 func (r *DNSZoneReplicator) zoneServed(ctx context.Context, entry dnsv1alpha1.ZoneClaimEntry) (bool, error) {

@@ -194,6 +194,19 @@ func (h *handoff) shadowExists(project, name string) bool {
 	return true
 }
 
+func (h *handoff) programShadow(project, name string) {
+	h.t.Helper()
+	ctx := context.Background()
+	var shadow dnsv1alpha1.DNSZone
+	if err := h.downstream.Get(ctx, client.ObjectKey{Namespace: h.shadowNamespace(project), Name: name}, &shadow); err != nil {
+		h.t.Fatal(err)
+	}
+	apimeta.SetStatusCondition(&shadow.Status.Conditions, metav1.Condition{Type: CondProgrammed, Status: metav1.ConditionTrue, Reason: ReasonProgrammed})
+	if err := h.downstream.Update(ctx, &shadow); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 func (h *handoff) deleteZone(project, name string) {
 	h.t.Helper()
 	ctx := context.Background()
@@ -516,6 +529,7 @@ func TestAServingZoneKeepsItsShadowWhenAnOverlappingZoneStartsServing(t *testing
 	h.admitted("p1", "apex")
 	h.createZone("p2", "c", "example.com")
 	h.refused("p2", "c")
+	h.programShadow("p1", "apex")
 
 	real := h.zones.ZoneClaims.ZoneServed
 	calls := 0
@@ -558,4 +572,44 @@ func TestADeletedProjectsZoneDoesNotHoldTheOwnerBack(t *testing.T) {
 	h.admitted("p1", "apex")
 	h.createZone("p1", "shop", "shop.example.com")
 	h.admitted("p1", "shop")
+}
+
+func TestOnlyAProgrammedShadowKeepsServingBesideAServedOverlappingZone(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		programmed bool
+		wantShadow bool
+	}{
+		{"programmed shadow", true, true},
+		{"shadow not programmed yet", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHandoff(t, "p1", "p2")
+			h.createZone("p1", "apex", "example.com")
+			h.admitted("p1", "apex")
+			h.createZone("p2", "c", "example.com")
+			h.refused("p2", "c")
+			if tc.programmed {
+				h.programShadow("p1", "apex")
+			}
+
+			real := h.zones.ZoneClaims.ZoneServed
+			h.zones.ZoneClaims.ZoneServed = func(ctx context.Context, entry dnsv1alpha1.ZoneClaimEntry) (bool, error) {
+				if entry.Zone.Cluster == "p2" {
+					return true, nil
+				}
+				return real(ctx, entry)
+			}
+			h.reconcileZone("p1", "apex")
+
+			if got := h.shadowExists("p1", "apex"); got != tc.wantShadow {
+				t.Errorf("p1/apex has a shadow = %v, want %v", got, tc.wantShadow)
+			}
+			cond := apimeta.FindStatusCondition(h.zone("p1", "apex").Status.Conditions, CondAccepted)
+			waiting := cond != nil && cond.Reason == ReasonPendingPreviousZoneRemoval
+			if waiting == tc.wantShadow {
+				t.Errorf("p1/apex Accepted = %+v, want waiting = %v", cond, !tc.wantShadow)
+			}
+		})
+	}
 }

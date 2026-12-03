@@ -24,7 +24,7 @@ require (
 	k8s.io/apimachinery v0.37.3
 	k8s.io/client-go v0.37.3
 	sigs.k8s.io/controller-runtime v0.25.3
-	sigs.k8s.io/multicluster-runtime v0.25.3-0.20261201160927-920319b29f8c
+	sigs.k8s.io/multicluster-runtime v0.25.3-0.20261202111519-a17dd59c8be2
 )
 
 require (

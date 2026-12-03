@@ -219,8 +219,13 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 
 	// Claims decide before the exact-name record, so a refused zone never
 	// takes the record from a project that holds the name.
+	serving := false
 	if r.ZoneClaims != nil {
-		res, ok, cerr := r.admitZoneClaim(ctx, upstreamCl.GetClient(), strategy, eventClient, string(req.ClusterName), &upstream)
+		var serr error
+		if serving, serr = r.shadowServing(ctx, strategy, &upstream); serr != nil {
+			return ctrl.Result{}, serr
+		}
+		res, ok, cerr := r.admitZoneClaim(ctx, upstreamCl.GetClient(), strategy, eventClient, string(req.ClusterName), &upstream, serving)
 		if cerr != nil || !ok {
 			return res, cerr
 		}
@@ -316,7 +321,7 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 	if r.ZoneClaims != nil {
 		// Admission and shadow creation aren't atomic: a demotion or an
 		// overlapping zone's handoff between them withdraws the shadow.
-		res, ok, cerr := r.admitZoneClaim(ctx, upstreamCl.GetClient(), strategy, eventClient, string(req.ClusterName), &upstream)
+		res, ok, cerr := r.admitZoneClaim(ctx, upstreamCl.GetClient(), strategy, eventClient, string(req.ClusterName), &upstream, serving)
 		if cerr != nil || !ok {
 			if cerr == nil {
 				_, cerr = r.deleteShadowZone(ctx, strategy, &upstream)

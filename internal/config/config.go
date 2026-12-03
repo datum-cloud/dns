@@ -39,7 +39,7 @@ type DNSZoneReplicatorControllerConfig struct {
 
 	// RequireDomainVerification holds a zone back until its domain is
 	// verified. When false, an admitted zone is served at once, which requires
-	// zoneClaims.enabled.
+	// zoneClaims.enabled and a positive zoneClaims.reservationPeriod.
 	//
 	// +default=true
 	RequireDomainVerification *bool `json:"requireDomainVerification"`
@@ -63,6 +63,9 @@ func (c DNSZoneReplicatorControllerConfig) Validate() error {
 	}
 	if !c.DomainVerificationRequired() && !c.ZoneClaims.Enabled {
 		return fmt.Errorf("controllers.dnsZoneReplicator.requireDomainVerification can be false only while controllers.dnsZoneReplicator.zoneClaims.enabled is true")
+	}
+	if !c.DomainVerificationRequired() && c.ZoneClaims.ReservationPeriod.Duration <= 0 {
+		return fmt.Errorf("controllers.dnsZoneReplicator.requireDomainVerification can be false only while controllers.dnsZoneReplicator.zoneClaims.reservationPeriod is positive")
 	}
 	return nil
 }

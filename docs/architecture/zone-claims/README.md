@@ -328,8 +328,11 @@ Rolling back to the defaults, with the gate on and claim sets off, therefore
 still stops every unverified zone served while the gate was off.
 
 The operator refuses to start with `requireDomainVerification: false` while
-`zoneClaims.enabled` is `false`. Serving before verification is safe only while
-claim sets refuse zones that overlap another project's.
+`zoneClaims.enabled` is `false` or `zoneClaims.reservationPeriod` is `0`.
+Serving before verification is safe only while claim sets refuse zones that
+overlap another project's, and while a deleted zone's name stays reserved, so
+another project can't take it over in the moment between delete and
+re-create.
 
 The replicator creates the `Domain` and publishes `status.domainRef` in both
 modes, so network-services-operator can find the zone.
@@ -556,7 +559,7 @@ setting.
 | `controllers.dnsZoneReplicator.zoneClaims.reservationPeriod` | `0` | How long a deleted zone's name stays reserved for its project. `0` turns reservations off. |
 | `controllers.dnsZoneReplicator.zoneClaims.maxEntries` | `256` | The most entries one claim set holds, from 1 to 1024. The `ZoneClaimSet` schema holds at most 1024, and the operator refuses to start with a larger value. |
 | `controllers.dnsZoneReplicator.grants.enabled` | `false` | Honor grants and handovers in `spec.grants`. |
-| `controllers.dnsZoneReplicator.requireDomainVerification` | `true` | Wait for a verified `Domain` before serving an `Active` zone. The operator refuses to start with `false` while `zoneClaims.enabled` is `false`. |
+| `controllers.dnsZoneReplicator.requireDomainVerification` | `true` | Wait for a verified `Domain` before serving an `Active` zone. The operator refuses to start with `false` while `zoneClaims.enabled` is `false` or `zoneClaims.reservationPeriod` is `0`. |
 
 An environment turns the settings on in this order:
 
@@ -605,6 +608,7 @@ authoritative server answers, not only what a condition says.
 |------|--------------|
 | Gate on refuses | With `requireDomainVerification: true`, an unverified zone isn't answered. |
 | Gate needs claims | The operator refuses to start with `requireDomainVerification: false` and `zoneClaims.enabled: false`. |
+| Gate needs reservations | The operator refuses to start with `requireDomainVerification: false` and `zoneClaims.reservationPeriod: 0`. |
 | Gate back on | A zone served with the gate off, still unverified, stops answering when the gate is turned back on. A zone with no annotation keeps answering. |
 | Gate off serves | With the gate off, a new zone's SOA is answered before its `Domain` is verified. |
 | Same name, second project | The second zone is `Contested`. Queries are answered from the first project's records only. |

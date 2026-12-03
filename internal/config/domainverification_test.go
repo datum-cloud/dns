@@ -5,6 +5,9 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestDomainVerificationIsRequiredByDefault(t *testing.T) {
@@ -36,10 +39,26 @@ func TestServingBeforeVerificationRequiresZoneClaims(t *testing.T) {
 
 	on := DNSZoneReplicatorControllerConfig{
 		RequireDomainVerification: &off,
-		ZoneClaims:                ZoneClaimsConfig{Enabled: true, MaxEntries: 256},
+		ZoneClaims:                ZoneClaimsConfig{Enabled: true, MaxEntries: 256, ReservationPeriod: metav1.Duration{Duration: time.Hour}},
 	}
 	if err := on.Validate(); err != nil {
 		t.Errorf("requireDomainVerification: false was refused with zone claims on: %v", err)
+	}
+}
+
+func TestServingBeforeVerificationRequiresReservations(t *testing.T) {
+	off := false
+	err := DNSZoneReplicatorControllerConfig{
+		RequireDomainVerification: &off,
+		ZoneClaims:                ZoneClaimsConfig{Enabled: true, MaxEntries: 256},
+	}.Validate()
+	if err == nil {
+		t.Fatal("requireDomainVerification: false was accepted with reservations off")
+	}
+	for _, field := range []string{"requireDomainVerification", "zoneClaims.reservationPeriod"} {
+		if !strings.Contains(err.Error(), field) {
+			t.Errorf("the error does not name %s: %v", field, err)
+		}
 	}
 }
 

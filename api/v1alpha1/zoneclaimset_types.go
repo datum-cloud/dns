@@ -68,6 +68,7 @@ type ZoneClaimZone struct {
 // +kubebuilder:validation:XValidation:rule="!(has(self.operatorSeeded) && self.operatorSeeded) || self.state == 'Reserved'",message="an operator-seeded entry is always Reserved"
 // +kubebuilder:validation:XValidation:rule="self.state != 'Active' || has(self.zone)",message="an Active entry has a zone"
 // +kubebuilder:validation:XValidation:rule="self.state != 'Reserved' || !has(self.zone)",message="a Reserved entry has no zone"
+// +kubebuilder:validation:XValidation:rule="!has(self.reservedUntil) || !has(self.zone)",message="an entry with a zone has no reservedUntil"
 // +kubebuilder:validation:XValidation:rule="has(self.reason) == (self.state == 'Contested')",message="reason is set exactly when the entry is Contested"
 // +kubebuilder:validation:XValidation:rule="has(self.blockedBy) == (has(self.reason) && self.reason in ['ClaimedByAnotherProject', 'ParentClaimedByAnotherProject', 'ChildClaimedByAnotherProject'])",message="blockedBy is set exactly when another project's entry blocks this one"
 type ZoneClaimEntry struct {
@@ -98,6 +99,11 @@ type ZoneClaimEntry struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	BlockedBy string `json:"blockedBy,omitempty"`
+
+	// ReservedUntil is when an entry whose zone was deleted stops holding the
+	// name for its project.
+	// +optional
+	ReservedUntil *metav1.Time `json:"reservedUntil,omitempty"`
 
 	// PreexistingOverlap marks an entry imported from the per-name accounting
 	// records that already served and overlapped another project's serving

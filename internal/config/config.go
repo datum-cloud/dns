@@ -50,6 +50,10 @@ type ZoneClaimsConfig struct {
 	//
 	// +default=256
 	MaxEntries int `json:"maxEntries"`
+
+	// ReservationPeriod is how long a deleted zone's name stays reserved for
+	// its project. Zero turns reservations off.
+	ReservationPeriod metav1.Duration `json:"reservationPeriod"`
 }
 
 // MaxZoneClaimEntries is the ZoneClaimSet schema's limit on entries.
@@ -61,6 +65,9 @@ func (c ZoneClaimsConfig) Validate() error {
 	}
 	if c.MaxEntries < 1 || c.MaxEntries > MaxZoneClaimEntries {
 		return fmt.Errorf("controllers.dnsZoneReplicator.zoneClaims.maxEntries must be from 1 to %d, got %d", MaxZoneClaimEntries, c.MaxEntries)
+	}
+	if c.ReservationPeriod.Duration < 0 {
+		return fmt.Errorf("controllers.dnsZoneReplicator.zoneClaims.reservationPeriod must not be negative, got %s", c.ReservationPeriod.Duration)
 	}
 	return nil
 }

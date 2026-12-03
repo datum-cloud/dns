@@ -201,10 +201,10 @@ var catalog = []ReasonInfo{
 		Explanation: "Another zone already holds this domain, so this one is not served. When zone " +
 			"claims are on, the message says whether the other zone holds the same name, a parent, " +
 			"or a child, and this zone is retried every minute and starts serving once that zone is " +
-			"deleted. When zone claims are off, it is not retried.",
+			"deleted and any reservation of its name expires. When zone claims are off, it is not retried.",
 		Remediation: "If the zone holding the domain is yours, delete it or use a different domain. " +
-			"Otherwise, with zone claims on, this zone serves once the other zone is deleted; with " +
-			"them off, delete and recreate this zone after that.",
+			"Otherwise, with zone claims on, this zone serves once the other zone is deleted and any " +
+			"reservation of its name expires; with them off, delete and recreate this zone after that.",
 	},
 
 	// ------------------------------------------------------------- conflict

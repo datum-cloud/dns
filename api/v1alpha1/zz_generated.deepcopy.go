@@ -2388,6 +2388,10 @@ func (in *ZoneClaimEntry) DeepCopyInto(out *ZoneClaimEntry) {
 		*out = new(ZoneClaimZone)
 		**out = **in
 	}
+	if in.ReservedUntil != nil {
+		in, out := &in.ReservedUntil, &out.ReservedUntil
+		*out = (*in).DeepCopy()
+	}
 	in.Since.DeepCopyInto(&out.Since)
 }
 

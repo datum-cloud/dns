@@ -49,6 +49,10 @@ type ZoneClaims struct {
 	// which entries count as serving is decided once and never revisited.
 	Accounting client.Reader
 
+	// ReservationPeriod is how long a deleted zone's entry keeps the name for
+	// its project. Zero removes the entry with the zone.
+	ReservationPeriod time.Duration
+
 	// ZoneGone reports whether the zone bound to an entry no longer exists or
 	// no longer claims the entry's name. It returns false unless that is
 	// definite.
@@ -112,8 +116,15 @@ func (z *ZoneClaims) Admit(ctx context.Context, claim dnsv1alpha1.ZoneClaimEntry
 		}
 		now := z.timeNow()
 		read := set.Spec.Entries
-		entries := read
+		entries := dropExpiredReservations(read, now)
 		i := slices.IndexFunc(entries, func(e dnsv1alpha1.ZoneClaimEntry) bool { return boundTo(e, claim) })
+		if i < 0 {
+			i = slices.IndexFunc(entries, func(e dnsv1alpha1.ZoneClaimEntry) bool { return reservedFor(e, claim) })
+			if i >= 0 {
+				entries = bindReserved(entries, i, claim)
+			}
+		}
+		appended := false
 		if i < 0 {
 			if len(entries) >= z.MaxEntries {
 				return errClaimSetFull
@@ -121,6 +132,7 @@ func (z *ZoneClaims) Admit(ctx context.Context, claim dnsv1alpha1.ZoneClaimEntry
 			claim.Since = now
 			entries = append(slices.Clone(entries), claim)
 			i = len(entries) - 1
+			appended = true
 		} else if entries[i].Zone.UID == "" {
 			entries = slices.Clone(entries)
 			bound := *entries[i].Zone
@@ -151,11 +163,21 @@ func (z *ZoneClaims) Admit(ctx context.Context, claim dnsv1alpha1.ZoneClaimEntry
 					break
 				}
 			}
-			log.FromContext(ctx).Info("dropping the claim of a zone that no longer exists",
+			log.FromContext(ctx).Info("releasing the claim of a zone that no longer exists",
 				"claimSet", setName, "name", entries[b].Name, "zone", entries[b].Zone)
-			entries = slices.Delete(slices.Clone(entries), b, b+1)
-			if b < i {
-				i--
+			if !appended {
+				var removed bool
+				if entries, removed = z.release(entries, b, now); removed && b < i {
+					i--
+				}
+				continue
+			}
+			rest, removed := z.release(entries[:i], b, now)
+			if !removed && reservedFor(rest[b], claim) {
+				entries, i, appended = bindReserved(rest, b, claim), b, false
+			} else {
+				entries = append(rest, entries[i])
+				i = len(entries) - 1
 			}
 		}
 		if !exists || !apiequality.Semantic.DeepEqual(read, entries) {
@@ -226,13 +248,61 @@ func (z *ZoneClaims) Release(ctx context.Context, claim dnsv1alpha1.ZoneClaimEnt
 		if i < 0 {
 			return nil
 		}
-		set.Spec.Entries = evaluateZoneClaims(slices.Delete(slices.Clone(set.Spec.Entries), i, i+1), z.timeNow())
+		now := z.timeNow()
+		entries, _ := z.release(set.Spec.Entries, i, now)
+		set.Spec.Entries = evaluateZoneClaims(dropExpiredReservations(entries, now), now)
 		if err := z.write(ctx, set, true); err != nil {
 			return err
 		}
 		observeZoneClaimSet(setName, set.Spec.Entries)
 		return nil
 	})
+}
+
+// release unbinds entries[i] from its deleted zone. An Active entry keeps the
+// name for its project for ReservationPeriod, unless another zone of the
+// project already holds the name; any other entry is removed, so a waiting
+// zone holds no place once it's gone.
+func (z *ZoneClaims) release(entries []dnsv1alpha1.ZoneClaimEntry, i int, now metav1.Time) ([]dnsv1alpha1.ZoneClaimEntry, bool) {
+	entries = slices.Clone(entries)
+	if z.ReservationPeriod <= 0 || entries[i].State != dnsv1alpha1.ZoneClaimActive || heldByAnotherZone(entries, i) {
+		return slices.Delete(entries, i, i+1), true
+	}
+	until := metav1.NewTime(now.Add(z.ReservationPeriod))
+	entries[i].Zone = nil
+	entries[i].ReservedUntil = &until
+	return entries, false
+}
+
+func heldByAnotherZone(entries []dnsv1alpha1.ZoneClaimEntry, i int) bool {
+	for j, e := range entries {
+		if j != i && e.Zone != nil && e.Name == entries[i].Name && sameClaimProject(e, entries[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func bindReserved(entries []dnsv1alpha1.ZoneClaimEntry, i int, claim dnsv1alpha1.ZoneClaimEntry) []dnsv1alpha1.ZoneClaimEntry {
+	entries = slices.Clone(entries)
+	zone := *claim.Zone
+	entries[i].Zone = &zone
+	entries[i].ReservedUntil = nil
+	return entries
+}
+
+func reservedFor(e, claim dnsv1alpha1.ZoneClaimEntry) bool {
+	return e.Zone == nil && e.ReservedUntil != nil && e.Name == claim.Name && sameClaimProject(e, claim)
+}
+
+func dropExpiredReservations(entries []dnsv1alpha1.ZoneClaimEntry, now metav1.Time) []dnsv1alpha1.ZoneClaimEntry {
+	expired := func(e dnsv1alpha1.ZoneClaimEntry) bool {
+		return e.Zone == nil && e.ReservedUntil != nil && !now.Before(e.ReservedUntil)
+	}
+	if !slices.ContainsFunc(entries, expired) {
+		return entries
+	}
+	return slices.DeleteFunc(slices.Clone(entries), expired)
 }
 
 func (z *ZoneClaims) get(ctx context.Context, name string) (*dnsv1alpha1.ZoneClaimSet, bool, error) {

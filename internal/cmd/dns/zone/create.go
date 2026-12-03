@@ -291,7 +291,8 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 	case rejected != nil && rejectedReason == util.ReasonDNSZoneInUse:
 		return nil, util.NewCLIError(util.ExitInvalid, rejected.Error()).
 			WithFix("another zone holds this domain. If that zone is yours, delete it. This zone can\n" +
-				"       start serving once the other zone is gone; " + checkOnIt + "\n" +
+				"       start serving once the other zone is gone and any reservation of its name\n" +
+				"       expires; " + checkOnIt + "\n" +
 				"       To give up on it, remove it with:\n" +
 				"       datumctl dns zone delete " + domain).
 			WithCause(rejected)

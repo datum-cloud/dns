@@ -233,7 +233,10 @@ holds the name:
 5. Run `normalize` and `evaluate`, and update the set with the resourceVersion
    you read. On a conflict, go back to step 2. If the entry that blocks this
    zone is bound to a zone that no longer exists and whose shadow zone is gone
-   too, drop that entry and evaluate again. An entry whose zone is gone but
+   too, release that entry as on zone deletion and evaluate again: an `Active`
+   entry becomes `Reserved` when `reservationPeriod` is positive, and is
+   dropped otherwise, and this zone binds it if it's the same project's zone
+   for the same name. An entry whose zone is gone but
    whose shadow remains, such as a zone deleted with its finalizer removed, is
    kept, so no other project serves an overlapping name beside the orphaned
    shadow.

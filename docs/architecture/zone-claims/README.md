@@ -578,8 +578,13 @@ An environment turns the settings on in this order:
 3. Review first the zones whose domain is already delegated to the platform.
    They answer for that domain as soon as the gate goes off, and whoever owns
    the zone is verified by delegation.
-4. Set `requireDomainVerification: false`.
-5. Turn on network-services-operator's `domainDelegation.enabled`.
+4. List every `Verified` `Domain` whose name, or a name above or below it, is
+   held by another project's entry. Each one is a name its owner verified and
+   another project serves once the gate goes off. Support releases it first,
+   because with the gate off the owner can't take it back alone. See
+   [Limitations](#limitations).
+5. Set `requireDomainVerification: false`.
+6. Turn on network-services-operator's `domainDelegation.enabled`.
 
 To roll back, turn off `domainDelegation.enabled` first, then set
 `requireDomainVerification` to `true`. Zones served while the gate was off and still
@@ -632,6 +637,8 @@ The verification cases across both operators are described in
 |------------|--------|
 | A dangling delegation: a domain delegated to the platform with no zone goes to whoever creates the zone first. | Reservations cover the case where a zone existed. network-services-operator flags a zone whose domain was delegated before it existed. |
 | A squatter's claim blocks the rightful owner. | Support releases it. There's no self-service contest. |
+| With the gate off, a squatter's zone serves the owner's name, even after the owner verifies the domain. | Support deletes the squatter's zone and `Domain`. A `Verified` condition never expires and can be gained by squatting, so it can't safely override the claim order. |
+| With the gate off, a project whose zone serves a domain delegated to the platform verifies that domain, whether or not it owns it. | Every zone shares the same nameservers, so a delegation doesn't name a project. Keep the gate on where names are delegated before their zone exists. |
 | A reservation lasts a fixed period. | It doesn't follow whether the domain is still delegated to the platform. |
 | A public suffix list update can move a registered domain boundary, so new zones look up a different set. | The list changes only with a dependency update. Check the diff of suffixes against existing claim sets before you upgrade. |
 | A busy registered domain causes update conflicts. | Conflicts retry. Sets are small and writes happen only on zone changes. |

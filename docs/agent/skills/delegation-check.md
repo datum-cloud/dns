@@ -30,9 +30,9 @@ is missing.
      do for them.
    - **Unknown**: say plainly that this hasn't been checked, not that
      it's broken. Check `domainLinked`: if false, there's no Domain
-     object to compare against at all (usually because domain
-     verification hasn't completed — hand off to `domain-verification`
-     if so); if true, the registrar simply hasn't been observed yet,
+     object to compare against at all (if the zone reports
+     PendingDomainVerification, hand off to `domain-verification`);
+     if true, the registrar simply hasn't been observed yet,
      which is normal for a few minutes after a zone is created.
 
 3. Never infer delegation state from `dns_zones_get`'s `Programmed`

@@ -170,7 +170,6 @@ func main() {
 		"version", version, "gitCommit", gitCommit,
 		"gitTreeState", gitTreeState, "buildDate", buildDate)
 
-	var serverConfig config.DNSOperator
 	var configData []byte
 	if len(serverConfigFile) > 0 {
 		var err error
@@ -181,15 +180,8 @@ func main() {
 		}
 	}
 
-	if err := runtime.DecodeInto(codecs.UniversalDecoder(), configData, &serverConfig); err != nil {
-		setupLog.Error(err, "unable to decode server config")
-		os.Exit(1)
-	}
-
-	// Ensure defaults are applied even if the decoded config was empty/partial.
-	// (The scheme defaulting may already have done this, but this makes it explicit.)
-	config.SetObjectDefaults_DNSOperator(&serverConfig)
-	if err := serverConfig.Controllers.DNSZoneReplicator.ZoneClaims.Validate(); err != nil {
+	serverConfig, err := loadServerConfig(configData)
+	if err != nil {
 		setupLog.Error(err, "invalid server config")
 		os.Exit(1)
 	}
@@ -381,8 +373,9 @@ func main() {
 			os.Exit(1)
 		}
 		zoneReplicator := &controller.DNSZoneReplicator{
-			DownstreamClient:    downstreamCluster.GetClient(),
-			AccountingNamespace: serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
+			DownstreamClient:        downstreamCluster.GetClient(),
+			AccountingNamespace:     serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
+			ServeBeforeVerification: serverConfig.Controllers.DNSZoneReplicator.ServeBeforeVerification(),
 		}
 		if claims := serverConfig.Controllers.DNSZoneReplicator.ZoneClaims; claims.Enabled {
 			zoneReplicator.ZoneClaims = &controller.ZoneClaims{
@@ -700,4 +693,18 @@ func runPrivateReplicator(serverConfig config.DNSOperator, hubKubeconfig string,
 		}
 	}
 	return runReplicator(ctrl.SetupSignalHandler(), runnables, hub, mcmgr)
+}
+
+// loadServerConfig decodes the operator config, applies its defaults, and
+// refuses a config the operator can't run safely.
+func loadServerConfig(data []byte) (config.DNSOperator, error) {
+	var c config.DNSOperator
+	if err := runtime.DecodeInto(codecs.UniversalDecoder(), data, &c); err != nil {
+		return c, fmt.Errorf("unable to decode server config: %w", err)
+	}
+	config.SetObjectDefaults_DNSOperator(&c)
+	if err := c.Controllers.DNSZoneReplicator.Validate(); err != nil {
+		return c, err
+	}
+	return c, nil
 }

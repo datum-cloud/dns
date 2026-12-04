@@ -166,9 +166,10 @@ var catalog = []ReasonInfo{
 		Reason:         sharedutil.ReasonPendingDomainVerification,
 		ConditionTypes: []string{sharedutil.CondAccepted, sharedutil.CondProgrammed},
 		Actionability:  ActionabilityUser,
-		Explanation: "This domain has not been verified as yours yet. Nothing programs into the DNS " +
-			"backend until verification finishes, and verification is a separate step the customer " +
-			"completes — Datum cannot finish it for them.",
+		Explanation: "This domain has not been verified as yours yet, and the platform requires " +
+			"verification before serving. Nothing programs into the DNS backend until verification " +
+			"finishes, and verification is a separate step the customer completes — Datum cannot " +
+			"finish it for them.",
 		Remediation:      "Complete domain verification: follow the instructions on the Domain object.",
 		Skill:            SkillDomainVerification,
 		ExpectedDuration: windowDomainVerification,

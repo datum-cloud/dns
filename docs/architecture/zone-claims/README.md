@@ -307,14 +307,32 @@ never reach the backend zone that another project serves.
   immediately, and its shadow zone is annotated
   `dns.networking.miloapis.com/served-before-verification: "true"`.
 
+The annotation is set only when the shadow is created with the gate off, and
+patches with the gate off keep it. A shadow created with the gate on never
+gains it. With the gate on, the shadow is patched only once the zone's domain
+is verified, and that patch clears the annotation, so a verified zone is
+treated like one created with the gate on if its domain later lapses.
+
 With the gate on, an unverified zone whose shadow carries the annotation loses
-its shadow, so turning the gate back on stops the zones that were served while
-it was off. A shadow without the annotation is left alone, which keeps zones
-that were served before the gate existed serving.
+its shadow and reports `PendingDomainVerification` on `Accepted`, and on
+`Programmed` if that was `True`. This also happens when admission doesn't
+admit the zone, such as while it waits for another project's zone to stop
+serving. Turning the gate back on therefore stops the zones that were served
+while it was off. A shadow without the annotation is left alone, which keeps
+zones that were served before the gate existed serving.
+
+While a shadow that carries the annotation is terminating, the record set
+replicator doesn't mirror record sets into it, even with `zoneClaims.enabled`
+off, so the shadow's finalizer can finish and the backend zone stops serving.
+Rolling back to the defaults, with the gate on and claim sets off, therefore
+still stops every unverified zone served while the gate was off.
 
 The operator refuses to start with `requireDomainVerification: false` while
-`zoneClaims.enabled` is `false`. Serving before verification is safe only while
-claim sets refuse zones that overlap another project's.
+`zoneClaims.enabled` is `false` or `zoneClaims.reservationPeriod` is `0`.
+Serving before verification is safe only while claim sets refuse zones that
+overlap another project's, and while a deleted zone's name stays reserved, so
+another project can't take it over in the moment between delete and
+re-create.
 
 The replicator creates the `Domain` and publishes `status.domainRef` in both
 modes, so network-services-operator can find the zone.
@@ -516,6 +534,19 @@ With the gate off, the DNS operator reads only `Domain.status.nameservers`,
 which it mirrors into `status.domainRef` for display. It never reads a `Domain`
 condition, so neither operator waits on the other.
 
+network-services-operator's `domainDelegation.enabled` setting verifies a
+`Domain` by a served, delegated zone. It depends on the gate being off, so the
+two settings change in a fixed order:
+
+- Turn `domainDelegation.enabled` on only after `requireDomainVerification` is
+  `false`.
+- Turn `domainDelegation.enabled` off before `requireDomainVerification` goes
+  back to `true`.
+
+With delegation verification on and the gate on, a zone waits for its `Domain`
+to be verified, and the `Domain` waits for the zone to be served. A customer
+who delegates without publishing the TXT record waits forever.
+
 ## Configuration
 
 Fields on the `DNSOperator` server config. Every default keeps the behavior from
@@ -528,7 +559,7 @@ setting.
 | `controllers.dnsZoneReplicator.zoneClaims.reservationPeriod` | `0` | How long a deleted zone's name stays reserved for its project. `0` turns reservations off. |
 | `controllers.dnsZoneReplicator.zoneClaims.maxEntries` | `256` | The most entries one claim set holds, from 1 to 1024. The `ZoneClaimSet` schema holds at most 1024, and the operator refuses to start with a larger value. |
 | `controllers.dnsZoneReplicator.grants.enabled` | `false` | Honor grants and handovers in `spec.grants`. |
-| `controllers.dnsZoneReplicator.requireDomainVerification` | `true` | Wait for a verified `Domain` before serving an `Active` zone. The operator refuses to start with `false` while `zoneClaims.enabled` is `false`. |
+| `controllers.dnsZoneReplicator.requireDomainVerification` | `true` | Wait for a verified `Domain` before serving an `Active` zone. The operator refuses to start with `false` while `zoneClaims.enabled` is `false` or `zoneClaims.reservationPeriod` is `0`. |
 
 An environment turns the settings on in this order:
 
@@ -536,6 +567,7 @@ An environment turns the settings on in this order:
 2. `zoneClaims.reservationPeriod` and `grants.enabled`.
 3. `requireDomainVerification: false`, following
    [Turning off the verification gate](#turning-off-the-verification-gate).
+4. network-services-operator's `domainDelegation.enabled`.
 
 ## Turning off the verification gate
 
@@ -546,9 +578,16 @@ An environment turns the settings on in this order:
 3. Review first the zones whose domain is already delegated to the platform.
    They answer for that domain as soon as the gate goes off, and whoever owns
    the zone is verified by delegation.
-4. Set `requireDomainVerification: false`.
+4. List every `Verified` `Domain` whose name, or a name above or below it, is
+   held by another project's entry. Each one is a name its owner verified and
+   another project serves once the gate goes off. Support releases it first,
+   because with the gate off the owner can't take it back alone. See
+   [Limitations](#limitations).
+5. Set `requireDomainVerification: false`.
+6. Turn on network-services-operator's `domainDelegation.enabled`.
 
-To roll back, set it to `true`. Zones served while the gate was off and still
+To roll back, turn off `domainDelegation.enabled` first, then set
+`requireDomainVerification` to `true`. Zones served while the gate was off and still
 unverified stop serving. Claim sets are valid in both modes. To turn claim sets
 off as well, turn the gate back on first.
 
@@ -574,6 +613,7 @@ authoritative server answers, not only what a condition says.
 |------|--------------|
 | Gate on refuses | With `requireDomainVerification: true`, an unverified zone isn't answered. |
 | Gate needs claims | The operator refuses to start with `requireDomainVerification: false` and `zoneClaims.enabled: false`. |
+| Gate needs reservations | The operator refuses to start with `requireDomainVerification: false` and `zoneClaims.reservationPeriod: 0`. |
 | Gate back on | A zone served with the gate off, still unverified, stops answering when the gate is turned back on. A zone with no annotation keeps answering. |
 | Gate off serves | With the gate off, a new zone's SOA is answered before its `Domain` is verified. |
 | Same name, second project | The second zone is `Contested`. Queries are answered from the first project's records only. |
@@ -597,6 +637,8 @@ The verification cases across both operators are described in
 |------------|--------|
 | A dangling delegation: a domain delegated to the platform with no zone goes to whoever creates the zone first. | Reservations cover the case where a zone existed. network-services-operator flags a zone whose domain was delegated before it existed. |
 | A squatter's claim blocks the rightful owner. | Support releases it. There's no self-service contest. |
+| With the gate off, a squatter's zone serves the owner's name, even after the owner verifies the domain. | Support deletes the squatter's zone and `Domain`. A `Verified` condition never expires and can be gained by squatting, so it can't safely override the claim order. |
+| With the gate off, a project whose zone serves a domain delegated to the platform verifies that domain, whether or not it owns it. | Every zone shares the same nameservers, so a delegation doesn't name a project. Keep the gate on where names are delegated before their zone exists. |
 | A reservation lasts a fixed period. | It doesn't follow whether the domain is still delegated to the platform. |
 | A public suffix list update can move a registered domain boundary, so new zones look up a different set. | The list changes only with a dependency update. Check the diff of suffixes against existing claim sets before you upgrade. |
 | A busy registered domain causes update conflicts. | Conflicts retry. Sets are small and writes happen only on zone changes. |

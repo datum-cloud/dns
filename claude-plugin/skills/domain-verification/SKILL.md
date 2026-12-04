@@ -1,6 +1,6 @@
 ---
 name: domain-verification
-description: Use when a Datum DNS zone shows PendingDomainVerification or domainLinked false, or a newly created zone isn't doing anything. Explains the domain ownership gate and where the customer clears it.
+description: Use when a Datum DNS zone shows PendingDomainVerification or domainLinked false. Explains the domain ownership gate and where the customer clears it.
 ---
 
 Call the `dns_guide` tool with `skill: "domain-verification"` and follow the procedure it returns. It is the procedure Datum's own assistant follows, adjusted for the datum-mcp tools available here.

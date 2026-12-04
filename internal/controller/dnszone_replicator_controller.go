@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -45,9 +46,17 @@ type DNSZoneReplicator struct {
 	// ZoneClaims admits zones through claim sets when set. Nil admits by
 	// exact name only.
 	ZoneClaims *ZoneClaims
+	// ServeBeforeVerification provisions admitted zones without waiting for
+	// their domain to be verified.
+	ServeBeforeVerification bool
 }
 
 const dnsZoneFinalizer = "dns.networking.miloapis.com/finalize-dnszone"
+
+// servedBeforeVerificationAnnotation marks a shadow created while
+// ServeBeforeVerification was on. Only such a shadow is removed once the gate is
+// back on and its domain is still unverified.
+const servedBeforeVerificationAnnotation = "dns.networking.miloapis.com/served-before-verification"
 
 // +kubebuilder:rbac:groups=dns.networking.miloapis.com,resources=dnszones,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=dns.networking.miloapis.com,resources=dnszones/status,verbs=get;update;patch
@@ -227,6 +236,9 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		res, ok, cerr := r.admitZoneClaim(ctx, upstreamCl.GetClient(), strategy, eventClient, string(req.ClusterName), &upstream, serving)
 		if cerr != nil || !ok {
+			if cerr == nil {
+				cerr = r.withdrawUnverifiedShadow(ctx, upstreamCl.GetClient(), strategy, &upstream)
+			}
 			return res, cerr
 		}
 		// A release or a dropped claim can demote this zone without touching it.
@@ -296,20 +308,39 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 	// Never provision DNS for a domain the requester hasn't proven they own.
 	// Without this gate, any syntactically valid domain name gets a live PowerDNS
 	// zone immediately, letting a tenant claim (and serve real traffic for) a
-	// domain someone else already controls.
-	verified, verr := r.isDomainVerified(ctx, upstreamCl.GetClient(), upstream.Namespace, upstream.Spec.DomainName)
-	if verr != nil {
-		return ctrl.Result{}, verr
-	}
-	if !verified {
-		base := upstream.DeepCopy()
-		if markPendingDomainVerification(&upstream, zoneClass) {
-			if perr := upstreamCl.GetClient().Status().Patch(ctx, &upstream, client.MergeFrom(base)); perr != nil {
-				return ctrl.Result{}, perr
-			}
+	// domain someone else already controls. Turning it off is safe only behind
+	// zone claims, which startup enforces.
+	if !r.ServeBeforeVerification {
+		verified, verr := r.isDomainVerified(ctx, upstreamCl.GetClient(), upstream.Namespace, upstream.Spec.DomainName)
+		if verr != nil {
+			return ctrl.Result{}, verr
 		}
-		lg.Info("domain not yet verified; deferring DNS provisioning", "domain", upstream.Spec.DomainName)
-		return ctrl.Result{}, nil
+		if !verified {
+			serving, derr := r.deleteShadowServedBeforeVerification(ctx, strategy, &upstream)
+			if derr != nil {
+				return ctrl.Result{}, derr
+			}
+			base := upstream.DeepCopy()
+			changed := markPendingDomainVerification(&upstream, zoneClass)
+			if !serving && apimeta.IsStatusConditionTrue(upstream.Status.Conditions, CondProgrammed) {
+				apimeta.SetStatusCondition(&upstream.Status.Conditions, metav1.Condition{
+					Type:               CondProgrammed,
+					Status:             metav1.ConditionFalse,
+					Reason:             ReasonPendingDomainVerification,
+					Message:            "Waiting for domain ownership verification before serving DNS",
+					ObservedGeneration: upstream.Generation,
+					LastTransitionTime: metav1.NewTime(time.Now()),
+				})
+				changed = true
+			}
+			if changed {
+				if perr := upstreamCl.GetClient().Status().Patch(ctx, &upstream, client.MergeFrom(base)); perr != nil {
+					return ctrl.Result{}, perr
+				}
+			}
+			lg.Info("domain not yet verified; deferring DNS provisioning", "domain", upstream.Spec.DomainName)
+			return ctrl.Result{}, nil
+		}
 	}
 
 	if _, err = r.ensureDownstreamZone(ctx, strategy, &upstream); err != nil {
@@ -434,7 +465,16 @@ func (r *DNSZoneReplicator) ensureDownstreamZone(ctx context.Context, strategy d
 		if !shadow.DeletionTimestamp.IsZero() {
 			return errDownstreamTerminating
 		}
+		servedBeforeVerification := r.ServeBeforeVerification &&
+			(isServedBeforeVerification(&shadow) || shadow.ResourceVersion == "")
 		shadow.Annotations = md.Annotations
+		if servedBeforeVerification {
+			shadow.Annotations = maps.Clone(md.Annotations)
+			if shadow.Annotations == nil {
+				shadow.Annotations = map[string]string{}
+			}
+			shadow.Annotations[servedBeforeVerificationAnnotation] = "true"
+		}
 		if !equality.Semantic.DeepEqual(shadow.Spec, upstream.Spec) {
 			shadow.Spec = upstream.Spec
 		}
@@ -938,6 +978,48 @@ func (r *DNSZoneReplicator) ensureDomainRef(ctx context.Context, c client.Client
 	base := upstream.DeepCopy()
 	upstream.Status.DomainRef = desired
 	return c.Status().Patch(ctx, upstream, client.MergeFrom(base))
+}
+
+func isServedBeforeVerification(shadow *dnsv1alpha1.DNSZone) bool {
+	return shadow.Annotations[servedBeforeVerificationAnnotation] == "true"
+}
+
+func (r *DNSZoneReplicator) withdrawUnverifiedShadow(ctx context.Context, c client.Client, strategy downstreamclient.ResourceStrategy, upstream *dnsv1alpha1.DNSZone) error {
+	if r.ServeBeforeVerification {
+		return nil
+	}
+	verified, err := r.isDomainVerified(ctx, c, upstream.Namespace, upstream.Spec.DomainName)
+	if err != nil || verified {
+		return err
+	}
+	_, err = r.deleteShadowServedBeforeVerification(ctx, strategy, upstream)
+	return err
+}
+
+// deleteShadowServedBeforeVerification deletes the zone's shadow when it carries
+// servedBeforeVerificationAnnotation, and reports whether a shadow remains.
+func (r *DNSZoneReplicator) deleteShadowServedBeforeVerification(ctx context.Context, strategy downstreamclient.ResourceStrategy, upstream *dnsv1alpha1.DNSZone) (bool, error) {
+	md, err := strategy.ObjectMetaFromUpstreamObject(ctx, upstream)
+	if err != nil {
+		return false, err
+	}
+	var shadow dnsv1alpha1.DNSZone
+	if err := r.DownstreamClient.Get(ctx, client.ObjectKey{Namespace: md.Namespace, Name: md.Name}, &shadow); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !isServedBeforeVerification(&shadow) {
+		return true, nil
+	}
+	if shadow.DeletionTimestamp.IsZero() {
+		if err := r.DownstreamClient.Delete(ctx, &shadow, client.Preconditions{UID: &shadow.UID}); client.IgnoreNotFound(err) != nil {
+			return false, err
+		}
+		log.FromContext(ctx).Info("deleted the shadow of a zone served before its domain was verified", "namespace", md.Namespace, "name", md.Name)
+	}
+	return false, nil
 }
 
 // isDomainVerified reports whether ownership of domainName has been proven in

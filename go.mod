@@ -24,7 +24,7 @@ require (
 	k8s.io/apimachinery v0.37.3
 	k8s.io/client-go v0.37.3
 	sigs.k8s.io/controller-runtime v0.25.3
-	sigs.k8s.io/multicluster-runtime v0.25.3-0.20261202111519-a17dd59c8be2
+	sigs.k8s.io/multicluster-runtime v0.25.3-0.20261203071706-b7fd219a9ee6
 )
 
 require (
@@ -144,7 +144,7 @@ require (
 	github.com/google/cel-go v0.30.0
 	github.com/google/gnostic-models v0.7.1 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
-	github.com/google/pprof v0.0.0-20261118010117-084b33a85f63
+	github.com/google/pprof v0.0.0-20261202234627-4b15199a2382
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect

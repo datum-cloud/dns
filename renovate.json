@@ -44,6 +44,13 @@
       "matchUpdateTypes": ["minor"],
       "dependencyDashboardApproval": true,
       "automerge": false
+    },
+    {
+      "description": "Open a patch of the PowerDNS Authoritative or Recursor image as soon as it is published, without the two-day hold or dashboard approval. PowerDNS ships security fixes as patch releases, and Renovate reads no advisory feed for Docker images, so the shared security exemption never applies to them.",
+      "matchPackageNames": ["powerdns/pdns-auth-*", "powerdns/pdns-recursor-*"],
+      "matchUpdateTypes": ["patch"],
+      "minimumReleaseAge": "0 days",
+      "dependencyDashboardApproval": false
     }
   ]
 }

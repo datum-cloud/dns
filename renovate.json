@@ -2,5 +2,48 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>datum-cloud/.github:renovate-config"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Read the PowerDNS image tags in the agent manifest, which sets the images the core DNS pods run.",
+      "managerFilePatterns": ["config/agent/manager.yaml"],
+      "matchStrings": [
+        "image:\\s*(?<depName>powerdns/[^:\\s]+):(?<currentValue>\\d+\\.\\d+\\.\\d+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Read the PowerDNS image the LMDB integration test starts, which must match the agent manifest.",
+      "managerFilePatterns": ["internal/dns/pdns/pdns_integration_test.go"],
+      "matchStrings": [
+        "\"(?<depName>powerdns/[^:\"\\s]+):(?<currentValue>\\d+\\.\\d+\\.\\d+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\""
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Move the PowerDNS Authoritative and Recursor images in one pull request, so the agent manifest and the LMDB integration test always run the same Authoritative version.",
+      "matchPackageNames": ["powerdns/pdns-auth-*", "powerdns/pdns-recursor-*"],
+      "groupName": "PowerDNS",
+      "groupSlug": "powerdns"
+    },
+    {
+      "description": "Give Lightning Stream a pull request of its own. The shared CI and build tools group takes every custom regex dependency, and a Lightning Stream release on hold in the PowerDNS group would hold back a PowerDNS fix.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["powerdns/lightningstream"],
+      "groupName": "Lightning Stream",
+      "groupSlug": "lightningstream"
+    },
+    {
+      "description": "Keep minor updates of the PowerDNS images behind the dashboard, as for any other image. The shared CI and build tools rule would otherwise open them without approval and merge them.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["powerdns/**"],
+      "matchUpdateTypes": ["minor"],
+      "dependencyDashboardApproval": true,
+      "automerge": false
+    }
   ]
 }

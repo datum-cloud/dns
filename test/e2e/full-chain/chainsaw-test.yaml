@@ -167,7 +167,7 @@ spec:
             recordType: A
             records:
             - name: api
-              ttl: 5
+              ttl: 60
               a:
                 content: 192.0.2.50
     - assert:

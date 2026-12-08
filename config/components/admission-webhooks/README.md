@@ -5,7 +5,10 @@ Cross-cluster admission registration for `DNSRecordSet`: a
 `display-value`) and a `ValidatingWebhookConfiguration` that refuses a write
 newly claiming an owner name another record set already holds in the same zone,
 either for the same record type or where either record set is a CNAME, since
-PowerDNS refuses any other record type beside a CNAME. The webhook **server**
+PowerDNS refuses any other record type beside a CNAME. The same webhook refuses
+a new TTL outside 60 to 86400 seconds or new TXT data over 2048 characters, and
+refuses a change to, or a delete of, a zone's SOA and apex NS records unless the
+zone itself is being deleted. The webhook **server**
 runs in the dns-operator manager; this bundle only registers admission with the
 control-plane apiserver.
 
@@ -30,6 +33,9 @@ corrected; it decides nothing the agent's first-come election does not decide
 again. A guard that blocked every DNS write while the webhook was unreachable
 would trade a late condition for the outage in #69, and the per-record
 `NotOwner` condition still reports anything that slips through.
+
+The record limits and the SOA and apex NS guard have no such backstop: while the
+webhook is unreachable the apiserver admits those writes unchecked.
 
 This component does not register `/validate-internal-dns`, the Private DNS reference checks for `DNSZoneAssociation`, `DNSRegistration`, `DNSRecordContribution`, `DNSNamingPolicy` and `DNSResolverAccessBinding`. In deployed environments the Private DNS control plane serves and registers that handler with `failurePolicy: Fail` (the `config/internal-dns` admission added in #238, and infra's `internal-dns-admission`). A second fail-closed registration here would block those writes whenever either server was unavailable. The dns-operator replicator still serves the handler, and `config/webhook` registers it for kind and e2e.
 

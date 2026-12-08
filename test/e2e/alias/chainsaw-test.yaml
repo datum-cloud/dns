@@ -162,7 +162,7 @@ spec:
             recordType: ALIAS
             records:
             - name: "@"
-              ttl: 5
+              ttl: 60
               alias:
                 content: example.com.
     - assert:

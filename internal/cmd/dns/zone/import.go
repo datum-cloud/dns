@@ -845,12 +845,8 @@ func bulkWriteSet(
 			},
 		}
 		err := c.Create(ctx, obj, writeOpts...)
-		if apierrors.IsAlreadyExists(err) {
-			// The conventional name is taken by a set this import may not write
-			// to — one it could have written to would have been resolved as the
-			// holder instead. Let the server pick the suffix rather than
-			// guessing one, so two concurrent imports cannot choose the same
-			// name.
+		if apierrors.IsAlreadyExists(err) && !joinableSet(ctx, c, zone, t, obj.Name) {
+			// The server picks the suffix, so two imports cannot choose the same one.
 			obj.Name = ""
 			obj.GenerateName = recordSetName(zone.Name, t) + "-"
 			err = c.Create(ctx, obj, writeOpts...)
@@ -882,6 +878,18 @@ func bulkWriteSet(
 
 // classifyWrite turns an API failure into the plugin's error vocabulary, naming
 // the record type so a partial bulk failure says which one lost.
+// joinableSet reports whether the set holding name is one this import writes
+// into, as a concurrent writer leaves behind. The import then reports a
+// conflict to re-run rather than start a second set of the type.
+func joinableSet(ctx context.Context, c client.Client, zone *dnsv1alpha1.DNSZone, t dnsv1alpha1.RRType, name string) bool {
+	var rs dnsv1alpha1.DNSRecordSet
+	if err := c.Get(ctx, client.ObjectKey{Namespace: util.ResourceNamespace, Name: name}, &rs); err != nil {
+		return true
+	}
+	owned, _ := util.MachineOwned(rs.Labels)
+	return rs.Spec.DNSZoneRef.Name == zone.Name && rs.Spec.RecordType == t && !owned
+}
+
 func classifyWrite(t dnsv1alpha1.RRType, domain string, err error) error {
 	cli := util.ClassifyError(err)
 	if cli.Code() == util.ExitConflict {

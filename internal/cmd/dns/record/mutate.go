@@ -193,11 +193,14 @@ func createSet(
 	}
 	err = c.Create(ctx, obj, createOptions(dryRun)...)
 	if apierrors.IsAlreadyExists(err) {
-		// The conventional name is taken, and by a set this command may not
-		// write to: one it could have written to would have been resolved
-		// instead of arriving here. Let the server pick the suffix rather than
-		// guessing one, so two creates racing for the same type cannot choose
-		// the same name.
+		joinable, jerr := joinableSet(ctx, c, zone, t, obj.Name)
+		if jerr != nil {
+			return nil, jerr
+		}
+		if joinable {
+			return nil, err
+		}
+		// The server picks the suffix, so two creates cannot choose the same one.
 		obj.Name = ""
 		obj.GenerateName = setObjectName(zone, t) + "-"
 		err = c.Create(ctx, obj, createOptions(dryRun)...)
@@ -206,6 +209,21 @@ func createSet(
 		return nil, err
 	}
 	return &writeResult{action: actionCreated, set: obj, after: after}, nil
+}
+
+// joinableSet reports whether the set holding name is one this command writes
+// into, as a create racing this one leaves behind. The caller's retry then
+// joins it rather than starting a second set of the type.
+func joinableSet(ctx context.Context, c client.Client, zone *dnsv1alpha1.DNSZone, t dnsv1alpha1.RRType, name string) (bool, error) {
+	var rs dnsv1alpha1.DNSRecordSet
+	err := c.Get(ctx, types.NamespacedName{Namespace: zone.Namespace, Name: name}, &rs)
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, util.ClassifyError(err)
+	}
+	return rs.Spec.DNSZoneRef.Name == zone.Name && rs.Spec.RecordType == t && !isMachineOwned(&rs), nil
 }
 
 // encodeForAPI converts every entry in a bucket to the form the API must store,

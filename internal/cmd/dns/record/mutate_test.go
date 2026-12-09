@@ -820,3 +820,61 @@ func TestCreateNeverLandsInAnotherType(t *testing.T) {
 		t.Errorf("new set has type %q, want A", got.Spec.RecordType)
 	}
 }
+
+func typeSets(t *testing.T, h *harness, rt dnsv1alpha1.RRType) []dnsv1alpha1.DNSRecordSet {
+	t.Helper()
+	var list dnsv1alpha1.DNSRecordSetList
+	if err := h.client.List(context.Background(), &list, client.InNamespace(util.ResourceNamespace)); err != nil {
+		t.Fatalf("listing record sets: %v", err)
+	}
+	var out []dnsv1alpha1.DNSRecordSet
+	for _, rs := range list.Items {
+		if rs.Spec.RecordType == rt {
+			out = append(out, rs)
+		}
+	}
+	return out
+}
+
+// Mutation check: fall back to GenerateName on every AlreadyExists and this
+// test finds two A sets.
+func TestCreateRacingAnotherCreateJoinsItsSet(t *testing.T) {
+	raced := false
+	ic := interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if !raced && obj.GetName() == "example-com-a" {
+				raced = true
+				if err := c.Create(ctx, recordSet(dnsv1alpha1.RRTypeA, aEntry("api", "203.0.113.12", nil))); err != nil {
+					return err
+				}
+				return apierrors.NewAlreadyExists(
+					schema.GroupResource{Group: "dns.networking.miloapis.com", Resource: "dnsrecordsets"}, obj.GetName())
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}
+
+	h := newHarnessWithInterceptor(t, &ic, testZone())
+	requireNoError(t, h.run("record", "create", testDomain, "www", "A", "203.0.113.11"))
+
+	sets := typeSets(t, h, dnsv1alpha1.RRTypeA)
+	if len(sets) != 1 {
+		t.Fatalf("A sets = %d, want 1: the create must join the set it raced", len(sets))
+	}
+	if got := len(sets[0].Spec.Records); got != 2 {
+		t.Errorf("records = %d, want 2 (api from the racing create, www from this one)", got)
+	}
+}
+
+func TestCreateBesideAGatewaySetStartsItsOwnSet(t *testing.T) {
+	h := newHarness(t, testZone(), gatewaySet(dnsv1alpha1.RRTypeA, aEntry("edge", "203.0.113.5", nil)))
+	requireNoError(t, h.run("record", "create", testDomain, "www", "A", "203.0.113.11"))
+
+	sets := typeSets(t, h, dnsv1alpha1.RRTypeA)
+	if len(sets) != 2 {
+		t.Fatalf("A sets = %d, want 2: the Gateway's set and a new one", len(sets))
+	}
+	if got := h.getSet(t, "example-com-a").Spec.Records; len(got) != 1 || got[0].Name != "edge" {
+		t.Errorf("Gateway set records = %+v, want only edge", got)
+	}
+}

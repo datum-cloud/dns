@@ -5,6 +5,7 @@ package plugin_test
 import (
 	"bytes"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -101,12 +102,14 @@ func TestClientSendsAFreshTokenFromTheCredentialsHelper(t *testing.T) {
 	if len(requests) == 0 {
 		t.Fatal("no requests observed")
 	}
+	// This process is not stamped with a version, so the client reports "dev".
+	wantUserAgent := "datumctl-dns/dev (" + runtime.GOOS + "/" + runtime.GOARCH + ")"
 	for _, r := range requests {
 		if r.Token != testToken {
 			t.Errorf("request to %q carried token %q, want the helper's %q", r.Path, r.Token, testToken)
 		}
-		if r.UserAgent != util.UserAgent() {
-			t.Errorf("User-Agent = %q, want %q", r.UserAgent, util.UserAgent())
+		if r.UserAgent != wantUserAgent {
+			t.Errorf("User-Agent = %q, want %q", r.UserAgent, wantUserAgent)
 		}
 	}
 

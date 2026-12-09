@@ -15,13 +15,18 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"k8s.io/client-go/rest"
+
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
 )
 
 const testServerName = "dns-mcp.datum-dns-system.svc.cluster.local"
@@ -206,5 +211,52 @@ func TestServe_FailsWhenCertificateCannotBeLoaded(t *testing.T) {
 		filepath.Join(dir, "missing.crt"), filepath.Join(dir, "missing.key"))
 	if err == nil || !strings.Contains(err.Error(), "loading TLS certificate") {
 		t.Fatalf("serve error = %v, want a certificate load failure", err)
+	}
+}
+
+func wantUserAgent() string {
+	return "datum-dns-mcp/0.1.0 (" + runtime.GOOS + "/" + runtime.GOARCH + ")"
+}
+
+func TestClientConfig_IdentifiesTheServerInTheUserAgent(t *testing.T) {
+	base := &rest.Config{Host: "https://milo.invalid", UserAgent: "inherited/1.0"}
+
+	cfg, err := clientConfig(base, "token", "my-project")
+	if err != nil {
+		t.Fatalf("clientConfig: %v", err)
+	}
+	if cfg.UserAgent != wantUserAgent() {
+		t.Fatalf("User-Agent = %q, want %q", cfg.UserAgent, wantUserAgent())
+	}
+}
+
+func TestClientForToken_SendsTheUserAgentToTheControlPlane(t *testing.T) {
+	var mu sync.Mutex
+	var userAgents []string
+	controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		userAgents = append(userAgents, r.UserAgent())
+		mu.Unlock()
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(controlPlane.Close)
+
+	c, err := clientForToken(&rest.Config{Host: controlPlane.URL}, "token", "my-project")
+	if err != nil {
+		t.Fatalf("clientForToken: %v", err)
+	}
+	// The read fails against a server that knows no API; only what it was
+	// sent matters here.
+	_ = c.List(t.Context(), &dnsv1alpha1.DNSZoneList{})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(userAgents) == 0 {
+		t.Fatal("the control plane saw no request")
+	}
+	for _, got := range userAgents {
+		if got != wantUserAgent() {
+			t.Errorf("User-Agent = %q, want %q", got, wantUserAgent())
+		}
 	}
 }

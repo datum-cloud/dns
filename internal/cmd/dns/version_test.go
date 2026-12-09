@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -38,6 +39,19 @@ func TestVersionDefaultOutput(t *testing.T) {
 	}
 	if want := "datumctl-dns v1.2.3 (DNS API dns.networking.miloapis.com/v1alpha1)\n"; got != want {
 		t.Errorf("output = %q, want %q", got, want)
+	}
+}
+
+func TestCommandStampsTheUserAgentWithTheVersion(t *testing.T) {
+	original, originalUtil := Version, util.Version
+	t.Cleanup(func() { Version, util.Version = original, originalUtil })
+	Version = "v1.2.3"
+
+	Command()
+
+	want := "datumctl-dns/v1.2.3 (" + runtime.GOOS + "/" + runtime.GOARCH + ")"
+	if got := util.UserAgent(); got != want {
+		t.Errorf("User-Agent = %q, want %q", got, want)
 	}
 }
 

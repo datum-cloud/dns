@@ -45,6 +45,8 @@ var entitlementSkip = map[string]bool{
 
 // Command builds the plugin's root command.
 func Command() *cobra.Command {
+	util.Version = Version
+
 	root := plugin.NewRootCmd("dns", short)
 
 	// Errors are rendered by main through util.RenderExit, which owns the

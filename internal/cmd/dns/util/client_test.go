@@ -5,8 +5,41 @@ package util
 import (
 	"errors"
 	"os"
+	"runtime"
 	"testing"
 )
+
+func TestUserAgent(t *testing.T) {
+	platform := " (" + runtime.GOOS + "/" + runtime.GOARCH + ")"
+
+	tests := []struct {
+		name    string
+		version string
+		want    string
+	}{
+		{name: "release", version: "v1.2.3", want: "datumctl-dns/v1.2.3" + platform},
+		{name: "unstamped", version: "", want: "datumctl-dns/dev" + platform},
+		{name: "sanitised", version: "v1.2.3 (x/y)", want: "datumctl-dns/v1.2.3xy" + platform},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original := Version
+			t.Cleanup(func() { Version = original })
+			Version = tt.version
+
+			if got := UserAgent(); got != tt.want {
+				t.Errorf("UserAgent() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUserAgentDefaultsToDev(t *testing.T) {
+	want := "datumctl-dns/dev (" + runtime.GOOS + "/" + runtime.GOARCH + ")"
+	if got := UserAgent(); got != want {
+		t.Errorf("UserAgent() = %q, want %q", got, want)
+	}
+}
 
 func TestTLSClientConfigIsInertByDefault(t *testing.T) {
 	// Production sets no CA file, and must keep verifying against the host's

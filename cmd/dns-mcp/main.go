@@ -53,6 +53,7 @@ import (
 
 	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
 	"go.miloapis.com/dns/internal/agent"
+	"go.miloapis.com/dns/internal/useragent"
 )
 
 const (
@@ -60,7 +61,8 @@ const (
 	// Set by the caller, not by the model.
 	projectHeader = "X-Datum-Project"
 
-	// serverName and serverVersion identify this server to MCP clients.
+	// serverName and serverVersion identify this server to MCP clients and,
+	// as its User-Agent, to the control plane.
 	serverName    = "datum-dns-mcp"
 	serverVersion = "0.1.0"
 
@@ -366,6 +368,7 @@ func clientConfig(baseConfig *rest.Config, token, project string) (*rest.Config,
 	cfg := rest.AnonymousClientConfig(rest.CopyConfig(baseConfig))
 	cfg.BearerToken = token
 	cfg.BearerTokenFile = ""
+	cfg.UserAgent = userAgent()
 
 	host, err := url.Parse(cfg.Host)
 	if err != nil {
@@ -375,6 +378,13 @@ func clientConfig(baseConfig *rest.Config, token, project string) (*rest.Config,
 	cfg.Host = host.String()
 
 	return cfg, nil
+}
+
+// userAgent identifies this server to the control plane. Without it client-go
+// sends a default named after the binary, which the platform cannot tell
+// apart from an arbitrary API client.
+func userAgent() string {
+	return useragent.String(serverName, serverVersion)
 }
 
 // clientForToken builds a client that reads project's control plane as the

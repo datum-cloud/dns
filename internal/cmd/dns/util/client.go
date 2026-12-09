@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/useragent"
 )
 
 const (
@@ -121,9 +122,14 @@ func tlsClientConfig() rest.TLSClientConfig {
 // backs --wait is unaffected.
 const RequestTimeout = 30 * time.Second
 
+// Version is the plugin's version, set by the root command from the value
+// stamped into the binary. It lives here because this package cannot import
+// the one that owns the version.
+var Version = "dev"
+
 // UserAgent identifies the plugin to the API server.
 func UserAgent() string {
-	return "datumctl-dns"
+	return useragent.String("datumctl-dns", Version)
 }
 
 // ProjectFromCmd reads the --project persistent flag from the command's root.

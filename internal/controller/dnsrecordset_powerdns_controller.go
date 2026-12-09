@@ -497,20 +497,8 @@ func (r *DNSRecordSetPowerDNSReconciler) SetupWithManager(mgr ctrl.Manager) erro
 		return err
 	}
 
-	rsHandler := handler.TypedFuncs[*dnsv1alpha1.DNSRecordSet, PowerDNSRecordSetReconcileRequest]{
-		CreateFunc: func(ctx context.Context, evt event.TypedCreateEvent[*dnsv1alpha1.DNSRecordSet], q workqueue.TypedRateLimitingInterface[PowerDNSRecordSetReconcileRequest]) {
-			enqueueRecordSetRequests(evt.Object, q)
-		},
-		UpdateFunc: func(ctx context.Context, evt event.TypedUpdateEvent[*dnsv1alpha1.DNSRecordSet], q workqueue.TypedRateLimitingInterface[PowerDNSRecordSetReconcileRequest]) {
-			enqueueRecordSetRequests(evt.ObjectNew, q)
-			enqueueRecordSetRequests(evt.ObjectOld, q)
-		},
-		DeleteFunc: func(ctx context.Context, evt event.TypedDeleteEvent[*dnsv1alpha1.DNSRecordSet], q workqueue.TypedRateLimitingInterface[PowerDNSRecordSetReconcileRequest]) {
-			enqueueRecordSetRequests(evt.Object, q)
-		},
-	}
 	if err := c.Watch(
-		source.TypedKind(mgr.GetCache(), &dnsv1alpha1.DNSRecordSet{}, rsHandler),
+		source.TypedKind(mgr.GetCache(), &dnsv1alpha1.DNSRecordSet{}, powerDNSRecordSetHandler()),
 	); err != nil {
 		return err
 	}
@@ -526,6 +514,21 @@ func (r *DNSRecordSetPowerDNSReconciler) SetupWithManager(mgr ctrl.Manager) erro
 	return c.Watch(
 		source.TypedKind(mgr.GetCache(), &dnsv1alpha1.DNSZone{}, zoneHandler),
 	)
+}
+
+func powerDNSRecordSetHandler() handler.TypedFuncs[*dnsv1alpha1.DNSRecordSet, PowerDNSRecordSetReconcileRequest] {
+	return handler.TypedFuncs[*dnsv1alpha1.DNSRecordSet, PowerDNSRecordSetReconcileRequest]{
+		CreateFunc: func(ctx context.Context, evt event.TypedCreateEvent[*dnsv1alpha1.DNSRecordSet], q workqueue.TypedRateLimitingInterface[PowerDNSRecordSetReconcileRequest]) {
+			enqueueRecordSetRequests(evt.Object, q)
+		},
+		UpdateFunc: func(ctx context.Context, evt event.TypedUpdateEvent[*dnsv1alpha1.DNSRecordSet], q workqueue.TypedRateLimitingInterface[PowerDNSRecordSetReconcileRequest]) {
+			enqueueRecordSetRequests(evt.ObjectNew, q)
+			enqueueRecordSetRequests(evt.ObjectOld, q)
+		},
+		DeleteFunc: func(ctx context.Context, evt event.TypedDeleteEvent[*dnsv1alpha1.DNSRecordSet], q workqueue.TypedRateLimitingInterface[PowerDNSRecordSetReconcileRequest]) {
+			enqueueRecordSetRequests(evt.Object, q)
+		},
+	}
 }
 
 func enqueueRecordSetRequests(rs *dnsv1alpha1.DNSRecordSet, q workqueue.TypedRateLimitingInterface[PowerDNSRecordSetReconcileRequest]) {

@@ -53,7 +53,9 @@ func TestProcessDrainsBeforeClosingListeners(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := l.Addr().String()
-	l.Close()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	key := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	keyPath := filepath.Join(dir, "key")

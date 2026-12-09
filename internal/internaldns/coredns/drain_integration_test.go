@@ -40,7 +40,9 @@ func testDNSDistBackendDrain(t *testing.T, tcpOnly bool) {
 			t.Fatal(err)
 		}
 		a := l.Addr().String()
-		l.Close()
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
 		return a
 	}
 	front := free()
@@ -112,10 +114,7 @@ addAction(AllRule(),SetEDNSOptionAction(65431,%q))
 		return nil
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if query("udp") == nil {
-			break
-		}
+	for query("udp") != nil {
 		if time.Now().After(deadline) {
 			t.Fatal("frontend did not start")
 		}

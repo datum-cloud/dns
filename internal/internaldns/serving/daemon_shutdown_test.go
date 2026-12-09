@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	contextdns "go.miloapis.com/dns-operator/internal/internaldns/coredns"
+	contextdns "go.miloapis.com/dns/internal/internaldns/coredns"
 )
 
 func TestDaemonShutdownHelper(t *testing.T) {

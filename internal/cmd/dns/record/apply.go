@@ -355,8 +355,6 @@ func newPlan(
 	return p
 }
 
-// resolve computes what spec.records becomes for one type.
-//
 // partition splits one type's desired records across the sets that already
 // hold their owner names, so a record is written where its siblings live rather
 // than duplicated into whichever object happened to sort first.
@@ -426,6 +424,8 @@ func holderOf(sets []*dnsv1alpha1.DNSRecordSet, ownerName, zoneDomain string) *d
 	return managed
 }
 
+// resolve computes what spec.records becomes for one type.
+//
 // With protection on, entries the platform owns survive untouched and the file
 // cannot add to a set a Gateway controls — writing there would be reverted, so
 // reporting success would be a lie. Without --prune the live entries stay and

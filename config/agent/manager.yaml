@@ -91,7 +91,7 @@ spec:
           value: http://localhost:8082
         - name: PDNS_API_KEY_FILE
           value: /run/pdns/api-key
-        image: ghcr.io/datum-cloud/dns-operator:latest
+        image: ghcr.io/datum-cloud/dns:latest
         imagePullPolicy: IfNotPresent
         name: manager
         ports:
@@ -132,7 +132,7 @@ spec:
         - name: pdns-shared
           mountPath: /run/pdns
       - name: pdns
-        image: powerdns/pdns-auth-51:latest
+        image: powerdns/pdns-auth-51:5.1.7
         imagePullPolicy: IfNotPresent
         ports:
           - containerPort: 53
@@ -144,6 +144,16 @@ spec:
           - containerPort: 8082
             name: api
             protocol: TCP
+        readinessProbe:
+          exec:
+            command:
+              - sh
+              - -c
+              - sdig 127.0.0.1 53 . SOA | grep -q '^Rcode:'
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
         volumeMounts:
           - name: lmdb
             mountPath: /lmdb
@@ -189,13 +199,20 @@ spec:
             - "ALL"
             add: ["NET_BIND_SERVICE", "SETUID", "SETGID", "DAC_OVERRIDE"]
       - name: pdns-recursor
-        image: powerdns/pdns-recursor-51:latest
+        image: powerdns/pdns-recursor-54:5.4.9
         imagePullPolicy: IfNotPresent
         # Recursor is only used by pdns-auth via localhost for ALIAS expansion.
         ports:
           - containerPort: 8083
             name: recursor
             protocol: TCP
+        readinessProbe:
+          tcpSocket:
+            port: recursor
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3
         command: ["/bin/sh","-c"]
         args:
           - |
@@ -223,13 +240,20 @@ spec:
             mountPath: /etc/powerdns
             readOnly: true
       - name: lightningstream
-        image: powerdns/lightningstream:main
+        image: powerdns/lightningstream:1.0.5
         imagePullPolicy: IfNotPresent
         command: ["lightningstream"]
         ports:
           - containerPort: 8500
             name: lmdb-metrics
             protocol: TCP
+        readinessProbe:
+          tcpSocket:
+            port: lmdb-metrics
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3
         args: ["--config", "/etc/lightningstream/lightningstream.yaml", "--minimum-pid", "50", "sync"]
         securityContext:
           runAsUser: 953

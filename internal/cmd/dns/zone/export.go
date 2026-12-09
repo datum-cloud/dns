@@ -11,9 +11,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/bind"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/util"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/cmd/dns/bind"
+	"go.miloapis.com/dns/internal/cmd/dns/util"
 )
 
 // exportTTL is the $TTL written at the top of an exported file. It is the
@@ -44,6 +44,7 @@ func exportCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&file, "file", "f", "", "Write to this path instead of standard output")
+	util.AddVPCFlag(cmd.Flags())
 	return cmd
 }
 
@@ -55,7 +56,7 @@ func runExport(cmd *cobra.Command, domain, file string) error {
 		return err
 	}
 
-	zone, err := getZone(ctx, c, util.ProjectFromCmd(cmd), domain)
+	zone, err := getZone(ctx, c, util.ProjectFromCmd(cmd), domain, util.VPCFromCmd(cmd))
 	if err != nil {
 		return err
 	}

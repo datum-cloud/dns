@@ -116,6 +116,27 @@ tenant control plane. A user watching a `DNSZone` therefore sees `Programmed=Tru
 only after the zone actually serves. See [Replication Model](./replication.md)
 for how the operator synthesizes status across the two clusters.
 
+A `DNSRecordSet` reports a second layer of status, one condition per owner name
+it holds, and the reasons that say why a record is blocked live there. See
+[Conditions and Reasons](./conditions.md) for what each reason means and whether
+it clears on its own.
+
+### Record Ownership
+
+An owner name within a zone belongs to one `DNSRecordSet` at a time, per record
+type, decided first-come. A record set holding several names can own some and
+lose others. See [Record Ownership](./record-ownership.md) for the election
+rules, when ownership moves, and how the operator decides whether two spellings
+of a name are the same claim.
+
+### DNSSEC
+
+The service does not sign the zones it is authoritative for, and there is no
+field anywhere in the API that turns signing on. This is a non-goal of the
+design, not a feature waiting to be built, so a domain delegated here has to
+have DNSSEC switched off at its registrar first. See [DNSSEC](./dnssec.md) for
+the reasoning and for what would justify revisiting it.
+
 ## Technology Stack
 
 | Component | Technology | Purpose |
@@ -140,12 +161,33 @@ See the [API Reference](./api-reference.md) for complete field documentation.
 
 ## Learn More
 
+- [Private DNS architecture](private-dns/README.md) — Private DNS
+  control plane, publication contracts, and shared serving architecture
+- [Private DNS API design](private-dns/README.md#api-design) — Annotated YAML for
+  contexts, regional access, private zones, and product publication
+- [Private DNS API contract](private-dns/api-contract.md) — Field ownership,
+  naming rules, permissions, status meanings, and compatibility rules
+- [Node-local Private DNS authority](../enhancements/node-local-private-dns-authority.md)
+  — Enable private answers on nodes and validate migration and rollback
+- [Private DNS deployment](../private-dns/deployment.md) — Configure the regional
+  fleet and plan rollouts and recovery
+- [Private DNS testing](../private-dns/testing.md) — Run qualification tests
+- [Private DNS performance](../private-dns/performance.md) — Measure query and
+  record update performance
+- [Record Ownership](./record-ownership.md) — Who owns a name in a zone, and
+  when that changes
+- [Zone Claims](./zone-claims/README.md) — Who may serve a name and its
+  subtree, and serving a zone before its domain is verified
+- [Conditions and Reasons](./conditions.md) — What each status reason means, and
+  whether it needs a person
 - [Deployment Topology](./topology.md) — Roles, control planes, and the serving
   layer
 - [Replication Model](./replication.md) — Shadow objects, namespace mapping, and
   status synthesis
 - [DNS Backends](./backends/README.md) — Backend model and available backends,
   including the [PowerDNS backend](./backends/powerdns.md)
+- [DNSSEC](./dnssec.md) — Why zones are unsigned, and what delegating a signed
+  domain requires
 - [API Reference](./api-reference.md) — Full resource schema and conditions
 
 ## References

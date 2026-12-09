@@ -14,9 +14,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/rdata"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/util"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/cmd/dns/rdata"
+	"go.miloapis.com/dns/internal/cmd/dns/util"
 )
 
 // zoneFilePath writes a zone file into a temporary directory and returns it.
@@ -478,7 +478,7 @@ func TestApplyWarnsOnConflictingTTLs(t *testing.T) {
 
 // --- owner-name identity ------------------------------------------------------
 
-// pdns.QualifyOwner keys an RRset on the QUALIFIED owner name, so "www" and
+// ownername.Qualify keys an RRset on the QUALIFIED owner name, so "www" and
 // "www.example.com." are one owner and "@", "" and "example.com." are one
 // owner. The CRD's name pattern admits all of them. Comparing the literal
 // strings sees two owners where the backend sees one, and the diff then lies:

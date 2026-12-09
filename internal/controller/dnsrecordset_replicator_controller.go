@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -22,14 +23,15 @@ import (
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 	mcsource "sigs.k8s.io/multicluster-runtime/pkg/source"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/display"
-	downstreamclient "go.miloapis.com/dns-operator/internal/downstreamclient"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/display"
+	downstreamclient "go.miloapis.com/dns/internal/downstreamclient"
 )
 
 type DNSRecordSetReplicator struct {
 	mgr              mcmanager.Manager
 	DownstreamClient client.Client
+	ZoneClaims       bool
 }
 
 const rsFinalizer = "dns.networking.miloapis.com/finalize-dnsrecordset"
@@ -44,16 +46,38 @@ const rsFinalizer = "dns.networking.miloapis.com/finalize-dnsrecordset"
 func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
 	lg := log.FromContext(ctx).WithValues("cluster", req.ClusterName, "namespace", req.Namespace, "name", req.Name)
 	ctx = log.IntoContext(ctx, lg)
-	lg.Info("reconcile start")
+	lg.V(1).Info("reconcile start")
 
 	upstreamCluster, err := r.mgr.GetCluster(ctx, req.ClusterName)
 	if err != nil {
-		return ctrl.Result{}, err
+		return getClusterErrorResult(ctx, r.mgr, err)
 	}
 
 	upstream, err := r.fetchUpstream(ctx, upstreamCluster, req.NamespacedName)
 	if err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if !upstream.DeletionTimestamp.IsZero() {
+		strategy := downstreamclient.NewMappedNamespaceResourceStrategy(req.ClusterName, upstreamCluster.GetClient(), r.DownstreamClient)
+		_, err := r.handleDeletion(ctx, upstreamCluster.GetClient(), strategy, &upstream)
+		return ctrl.Result{}, err
+	}
+
+	// Resolve visibility before installing public finalizers or creating events.
+	var zone dnsv1alpha1.DNSZone
+	zoneErr := upstreamCluster.GetClient().Get(ctx,
+		types.NamespacedName{Namespace: req.Namespace, Name: upstream.Spec.DNSZoneRef.Name}, &zone)
+	if zoneErr != nil && !apierrors.IsNotFound(zoneErr) {
+		return ctrl.Result{}, zoneErr
+	}
+	if zoneErr == nil && zone.Spec.Visibility == dnsv1alpha1.DNSZoneVisibilityPrivate {
+		if controllerutil.ContainsFinalizer(&upstream, rsFinalizer) {
+			strategy := downstreamclient.NewMappedNamespaceResourceStrategy(req.ClusterName, upstreamCluster.GetClient(), r.DownstreamClient)
+			_, err := r.handleDeletion(ctx, upstreamCluster.GetClient(), strategy, &upstream)
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
 	}
 
 	// Build a typed clientset from the upstream cluster REST config so we can
@@ -71,8 +95,9 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 
 	strategy := downstreamclient.NewMappedNamespaceResourceStrategy(req.ClusterName, upstreamCluster.GetClient(), r.DownstreamClient)
 
-	// Ensure upstream finalizer (non-deletion path; replaces webhook defaulter)
-	if upstream.DeletionTimestamp.IsZero() && !controllerutil.ContainsFinalizer(&upstream, rsFinalizer) {
+	// Claim the public deletion lifecycle only once zone visibility is known.
+	// A record can arrive before its private zone in a project control plane.
+	if zoneErr == nil && upstream.DeletionTimestamp.IsZero() && !controllerutil.ContainsFinalizer(&upstream, rsFinalizer) {
 		base := upstream.DeepCopy()
 		controllerutil.AddFinalizer(&upstream, rsFinalizer)
 		if err := upstreamCluster.GetClient().Patch(ctx, &upstream, client.MergeFrom(base)); err != nil {
@@ -83,29 +108,13 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 		return ctrl.Result{}, nil
 	}
 
-	// Deletion path: downstream-first via finalizer
-	if !upstream.DeletionTimestamp.IsZero() {
-		done, err := r.handleDeletion(ctx, upstreamCluster.GetClient(), strategy, &upstream)
-		if err != nil {
-			lg.Error(err, "deletion handling error; requeueing")
-			return ctrl.Result{}, err
-		}
-		if !done {
-			lg.Info("downstream DNSRecordSet still deleting; waiting for downstream update")
-			return ctrl.Result{}, nil
-		}
-		lg.Info("finalizer removed; allowing upstream DNSRecordSet to finalize")
-		// finalizer removed; allow upstream object to finalize
-		return ctrl.Result{}, nil
-	}
-
 	// Gate on referenced DNSZone early and update status when missing.
 	// We fetch the zone before emitting the spec-update event so we can include
 	// the domain name annotation.
-	var zone dnsv1alpha1.DNSZone
-	if err := upstreamCluster.GetClient().Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: upstream.Spec.DNSZoneRef.Name}, &zone); err != nil {
-		if apierrors.IsNotFound(err) {
+	if zoneErr != nil {
+		if apierrors.IsNotFound(zoneErr) {
 			zoneMsg := fmt.Sprintf("DNSZone %q not found", upstream.Spec.DNSZoneRef.Name)
+			base := upstream.DeepCopy()
 			if apimeta.SetStatusCondition(&upstream.Status.Conditions, metav1.Condition{
 				Type:               CondAccepted,
 				Status:             metav1.ConditionFalse,
@@ -114,7 +123,6 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 				ObservedGeneration: upstream.Generation,
 				LastTransitionTime: metav1.NewTime(time.Now()),
 			}) {
-				base := upstream.DeepCopy()
 				if err := upstreamCluster.GetClient().Status().Patch(ctx, &upstream, client.MergeFrom(base)); err != nil {
 					return ctrl.Result{}, err
 				}
@@ -122,13 +130,18 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 			lg.Info("referenced DNSZone not found; marked Accepted=False and exiting early", "dnsZone", upstream.Spec.DNSZoneRef.Name)
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, zoneErr
 	}
 
 	// If the zone is being deleted, do not program downstream recordset
 	if !zone.DeletionTimestamp.IsZero() {
 		lg.Info("referenced DNSZone is deleting; skipping downstream programming", "dnsZone", zone.Name)
 		return ctrl.Result{}, nil
+	}
+
+	if r.ZoneClaims && zoneRefused(&zone) {
+		lg.V(1).Info("referenced DNSZone is refused; skipping downstream programming", "dnsZone", zone.Name)
+		return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, nil
 	}
 
 	// Ensure OwnerReference to upstream DNSZone (same ns).
@@ -157,9 +170,26 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 		}
 		// Continue with downstream processing - don't return early
 	}
-	// Ensure the downstream recordset object mirrors the upstream spec
-	if _, err = r.ensureDownstreamRecordSet(ctx, strategy, &upstream); err != nil {
+	if err := checkDownstreamZone(ctx, r.DownstreamClient, strategy, &zone, r.ZoneClaims); errors.Is(err, errDownstreamTerminating) {
+		lg.V(1).Info("downstream DNSZone is terminating; skipping downstream programming", "dnsZone", zone.Name)
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	} else if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// Ensure the downstream recordset object mirrors the upstream spec
+	operation, err := r.ensureDownstreamRecordSet(ctx, strategy, &upstream)
+	if errors.Is(err, errDownstreamTerminating) {
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if operation == controllerutil.OperationResultCreated {
+		// The cached client may not observe the new shadow immediately. Its create
+		// event will enqueue another reconcile once it is visible; reading it here
+		// turns normal cache propagation into NotFound/AlreadyExists error bursts.
+		return ctrl.Result{}, nil
 	}
 
 	// Mirror downstream status (conditions + records) when the shadow exists
@@ -237,8 +267,8 @@ func (r *DNSRecordSetReplicator) fetchUpstream(ctx context.Context, cl cluster.C
 	return upstream, nil
 }
 
-// handleDeletion deletes the downstream shadow object and removes the upstream finalizer
-// once the shadow is confirmed gone. It returns done=true only when the finalizer has been removed
+// handleDeletion deletes the downstream shadow object, then its anchor, and removes the upstream
+// finalizer once both are gone. It returns done=true only when the finalizer has been removed
 // (or when no finalizer is present). When the downstream still exists, it returns done=false, nil.
 func (r *DNSRecordSetReplicator) handleDeletion(
 	ctx context.Context,
@@ -261,6 +291,10 @@ func (r *DNSRecordSetReplicator) handleDeletion(
 	var shadow dnsv1alpha1.DNSRecordSet
 	getErr := r.DownstreamClient.Get(ctx, types.NamespacedName{Namespace: md.Namespace, Name: md.Name}, &shadow)
 	if apierrors.IsNotFound(getErr) {
+		// Nothing owns the anchor, so garbage collection never removes it.
+		if err := strategy.DeleteAnchorForObject(ctx, upstream); err != nil {
+			return false, err
+		}
 		base := upstream.DeepCopy()
 		controllerutil.RemoveFinalizer(upstream, rsFinalizer)
 		if err := upstreamClient.Patch(ctx, upstream, client.MergeFrom(base)); err != nil {
@@ -295,11 +329,20 @@ func (r *DNSRecordSetReplicator) ensureDownstreamRecordSet(ctx context.Context, 
 		return controllerutil.OperationResultNone, err
 	}
 
+	if err := checkDownstreamNamespace(ctx, r.DownstreamClient, md.Namespace); err != nil {
+		return controllerutil.OperationResultNone, err
+	}
+
 	shadow := dnsv1alpha1.DNSRecordSet{}
 	shadow.SetNamespace(md.Namespace)
 	shadow.SetName(md.Name)
 
 	res, cErr := controllerutil.CreateOrPatch(ctx, r.DownstreamClient, &shadow, func() error {
+		// Namespace deletion may have removed the anchor before the record's
+		// provider finalizer finishes. Do not recreate it or mutate a dying shadow.
+		if !shadow.DeletionTimestamp.IsZero() {
+			return errDownstreamTerminating
+		}
 		shadow.Annotations = md.Annotations
 		if !equality.Semantic.DeepEqual(shadow.Spec, upstream.Spec) {
 			shadow.Spec = upstream.Spec
@@ -307,9 +350,13 @@ func (r *DNSRecordSetReplicator) ensureDownstreamRecordSet(ctx context.Context, 
 		return strategy.SetControllerReference(ctx, upstream, &shadow)
 	})
 	if cErr != nil {
-		return res, cErr
+		return res, downstreamTerminationError(cErr)
 	}
-	log.FromContext(ctx).Info("ensured downstream DNSRecordSet", "operation", res, "namespace", shadow.Namespace, "name", shadow.Name)
+	ensuredLog := log.FromContext(ctx)
+	if res == controllerutil.OperationResultNone {
+		ensuredLog = ensuredLog.V(1)
+	}
+	ensuredLog.Info("ensured downstream DNSRecordSet", "operation", res, "namespace", shadow.Namespace, "name", shadow.Name)
 	return res, nil
 }
 

@@ -1,0 +1,84 @@
+package serving
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+
+	"go.miloapis.com/dns/internal/internaldns/model"
+)
+
+// bindingFence retains mapping lifetime and order independently of shard snapshots.
+type bindingFence struct {
+	Identity string `json:"identity"`
+	// Pinned is the part of Identity that may never change: the source and the
+	// listener port and transports. The addresses may move with a newer
+	// configuration revision. A fence written before it was recorded leaves it
+	// empty and allows no move until a snapshot records it.
+	Pinned                  string              `json:"pinned,omitempty"`
+	ConfigurationGeneration uint64              `json:"configurationGeneration"`
+	ConfigurationRevision   uint64              `json:"configurationRevision"`
+	Version                 model.AccessVersion `json:"version"`
+	Tombstone               bool                `json:"tombstone"`
+}
+
+func bindingIdentity(b model.Binding) string {
+	transports := append([]model.Transport(nil), b.Transports...)
+	sort.Slice(transports, func(i, j int) bool { return transports[i] < transports[j] })
+	data, _ := json.Marshal(struct {
+		Project, Context, Node, Regional string
+		Port                             uint16
+		Transports                       []model.Transport
+	}{b.ProjectUID, b.ContextUID, b.ConsumerAddress, b.ClusterAddress, b.Port, transports})
+	return model.Hash(data)
+}
+
+func bindingPinnedIdentity(b model.Binding) string {
+	transports := append([]model.Transport(nil), b.Transports...)
+	sort.Slice(transports, func(i, j int) bool { return transports[i] < transports[j] })
+	data, _ := json.Marshal(struct {
+		Project, Context string
+		Port             uint16
+		Transports       []model.Transport
+	}{b.ProjectUID, b.ContextUID, b.Port, transports})
+	return model.Hash(data)
+}
+
+func bindingFenceFor(b model.Binding) bindingFence {
+	return bindingFence{Identity: bindingIdentity(b), Pinned: bindingPinnedIdentity(b), ConfigurationGeneration: b.BindingGeneration, ConfigurationRevision: b.ConfigurationRevision, Version: b.Version, Tombstone: b.Tombstone}
+}
+
+func advanceBindingFences(prior map[string]bindingFence, snapshot model.ServingSnapshot) (map[string]bindingFence, error) {
+	next := make(map[string]bindingFence, len(prior)+len(snapshot.Bindings))
+	for uid, old := range prior {
+		withdrawn := old
+		withdrawn.Tombstone = true
+		next[uid] = withdrawn
+	}
+	for _, b := range snapshot.Bindings {
+		candidate := bindingFenceFor(b)
+		if old, ok := prior[b.BindingUID]; ok {
+			if old.Pinned == "" && candidate.Identity != old.Identity || old.Pinned != "" && candidate.Pinned != old.Pinned {
+				return nil, fmt.Errorf("binding %s changed its UID-pinned source or listeners", b.BindingUID)
+			}
+			if candidate.Identity != old.Identity && candidate.ConfigurationRevision <= old.ConfigurationRevision {
+				return nil, fmt.Errorf("binding %s moved its addresses without a newer configuration revision", b.BindingUID)
+			}
+			if candidate.ConfigurationGeneration < old.ConfigurationGeneration || candidate.ConfigurationRevision < old.ConfigurationRevision {
+				return nil, fmt.Errorf("binding %s configuration regressed", b.BindingUID)
+			}
+			cmp := model.Compare(candidate.Version.Epoch, candidate.Version.Sequence, old.Version.Epoch, old.Version.Sequence)
+			if cmp < 0 {
+				return nil, fmt.Errorf("binding %s access version regressed", b.BindingUID)
+			}
+			if old.Tombstone && !candidate.Tombstone && cmp <= 0 {
+				return nil, fmt.Errorf("binding %s reactivation requires a newer access version", b.BindingUID)
+			}
+			if old.Tombstone != candidate.Tombstone && candidate.ConfigurationRevision <= old.ConfigurationRevision {
+				return nil, fmt.Errorf("binding %s withdrawal or reactivation requires a newer configuration revision", b.BindingUID)
+			}
+		}
+		next[b.BindingUID] = candidate
+	}
+	return next, nil
+}

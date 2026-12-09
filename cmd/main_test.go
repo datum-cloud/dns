@@ -18,17 +18,16 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	mcbuilder "sigs.k8s.io/multicluster-runtime/pkg/builder"
-	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 
 	multiclusterproviders "go.miloapis.com/milo/pkg/multicluster-runtime"
 
-	"go.miloapis.com/dns-operator/internal/config"
+	"go.miloapis.com/dns/internal/config"
 )
 
 // TestReplicatorProviderLifecycle exercises the replicator startup path from
-// cmd/main.go against envtest: initializeClusterDiscovery builds the single
-// cluster discovery provider, and runReplicator starts everything.
+// cmd/main.go against envtest: newReplicatorManager builds the single cluster
+// discovery provider and the manager, and runReplicator starts everything.
 //
 // It asserts that the multicluster manager engages the cluster on its own -
 // there is no explicit provider start call anymore - by requiring that a
@@ -43,7 +42,7 @@ func TestReplicatorProviderLifecycle(t *testing.T) {
 
 	cfg, err := testEnv.Start()
 	if err != nil {
-		t.Fatalf("starting envtest: %v (run 'make setup-envtest' or set KUBEBUILDER_ASSETS)", err)
+		t.Fatalf("starting envtest: %v (run 'task setup-envtest' or set KUBEBUILDER_ASSETS)", err)
 	}
 	t.Cleanup(func() {
 		if err := testEnv.Stop(); err != nil {
@@ -66,21 +65,13 @@ func TestReplicatorProviderLifecycle(t *testing.T) {
 	serverConfig := config.DNSOperator{
 		Discovery: config.DiscoveryConfig{Mode: multiclusterproviders.ProviderSingle},
 	}
-	runnables, provider, err := initializeClusterDiscovery(serverConfig, deploymentCluster, scheme)
-	if err != nil {
-		t.Fatalf("initializeClusterDiscovery: %v", err)
-	}
-	if provider == nil {
-		t.Fatal("initializeClusterDiscovery returned a nil provider")
-	}
-
-	mcmgr, err := mcmanager.New(cfg, provider, ctrl.Options{
+	runnables, mcmgr, err := newReplicatorManager(serverConfig, cfg, deploymentCluster, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
 	})
 	if err != nil {
-		t.Fatalf("creating multicluster manager: %v", err)
+		t.Fatalf("newReplicatorManager: %v", err)
 	}
 
 	// A controller registered through the multicluster builder only starts
@@ -156,7 +147,7 @@ func TestReplicatorProviderLifecycle(t *testing.T) {
 }
 
 // firstEnvTestBinaryDir locates envtest binaries under ./bin/k8s so the test can
-// run from an IDE without KUBEBUILDER_ASSETS being set. Run 'make setup-envtest'
+// run from an IDE without KUBEBUILDER_ASSETS being set. Run 'task setup-envtest'
 // to populate it.
 func firstEnvTestBinaryDir(t *testing.T) string {
 	t.Helper()

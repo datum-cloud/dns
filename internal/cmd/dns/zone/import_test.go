@@ -19,10 +19,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/bind"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/rdata"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/util"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/cmd/dns/bind"
+	"go.miloapis.com/dns/internal/cmd/dns/rdata"
+	"go.miloapis.com/dns/internal/cmd/dns/util"
 )
 
 const (
@@ -916,7 +916,7 @@ func TestImportDryRunSkipsPlatformRecordsToo(t *testing.T) {
 
 // --- owner-name identity ------------------------------------------------------
 
-// The backend keys an RRset on the QUALIFIED owner name: pdns.QualifyOwner
+// The backend keys an RRset on the QUALIFIED owner name: ownername.Qualify
 // treats "@", "" and "example.com." as one owner, and "www" and
 // "www.example.com." as one owner. The CRD's name pattern admits every one of
 // those spellings, so anything in import.go that compares owner names literally

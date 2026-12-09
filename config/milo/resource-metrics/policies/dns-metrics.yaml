@@ -56,6 +56,12 @@ spec:
                   value: "object.metadata.uid"
                 - name: domain_name
                   value: "object.spec.domainName"
+                - name: visibility
+                  value: |
+                    has(object.spec.visibility) ? object.spec.visibility : 'Public'
+                - name: dns_zone_class_name
+                  value: |
+                    has(object.spec.dnsZoneClassName) ? object.spec.dnsZoneClassName : ''
 
     - name: dns-zone-created
       resource:
@@ -67,7 +73,7 @@ spec:
           help: "created timestamp"
           type: gauge
           metrics:
-            - value: "double(timestamp(object.metadata.creationTimestamp).getSeconds())"
+            - value: "double(int(timestamp(object.metadata.creationTimestamp)))"
               labels:
                 - name: name
                   value: "object.metadata.name"
@@ -85,7 +91,7 @@ spec:
           type: gauge
           metrics:
             - value: |
-                has(object.metadata.deletionTimestamp) ? double(timestamp(object.metadata.deletionTimestamp).getSeconds()) : 0.0
+                has(object.metadata.deletionTimestamp) ? double(int(timestamp(object.metadata.deletionTimestamp))) : 0.0
               labels:
                 - name: name
                   value: "object.metadata.name"
@@ -153,7 +159,7 @@ spec:
           metrics:
             - value: |
                 object.status.conditions.exists(c, c.type == 'Accepted') ?
-                  double(timestamp(object.status.conditions.filter(c, c.type == 'Accepted')[0].lastTransitionTime).getSeconds()) :
+                  double(int(timestamp(object.status.conditions.filter(c, c.type == 'Accepted')[0].lastTransitionTime))) :
                   0.0
               labels:
                 - name: name
@@ -172,7 +178,7 @@ spec:
                       object.status.conditions.filter(c, c.type == 'Accepted')[0].status : ''
             - value: |
                 object.status.conditions.exists(c, c.type == 'Programmed') ?
-                  double(timestamp(object.status.conditions.filter(c, c.type == 'Programmed')[0].lastTransitionTime).getSeconds()) :
+                  double(int(timestamp(object.status.conditions.filter(c, c.type == 'Programmed')[0].lastTransitionTime))) :
                   0.0
               labels:
                 - name: name
@@ -255,7 +261,7 @@ spec:
           help: "created timestamp"
           type: gauge
           metrics:
-            - value: "double(timestamp(object.metadata.creationTimestamp).getSeconds())"
+            - value: "double(int(timestamp(object.metadata.creationTimestamp)))"
               labels:
                 - name: name
                   value: "object.metadata.name"
@@ -273,7 +279,7 @@ spec:
           type: gauge
           metrics:
             - value: |
-                has(object.metadata.deletionTimestamp) ? double(timestamp(object.metadata.deletionTimestamp).getSeconds()) : 0.0
+                has(object.metadata.deletionTimestamp) ? double(int(timestamp(object.metadata.deletionTimestamp))) : 0.0
               labels:
                 - name: name
                   value: "object.metadata.name"
@@ -341,7 +347,7 @@ spec:
           metrics:
             - value: |
                 object.status.conditions.exists(c, c.type == 'Accepted') ?
-                  double(timestamp(object.status.conditions.filter(c, c.type == 'Accepted')[0].lastTransitionTime).getSeconds()) :
+                  double(int(timestamp(object.status.conditions.filter(c, c.type == 'Accepted')[0].lastTransitionTime))) :
                   0.0
               labels:
                 - name: name
@@ -360,7 +366,7 @@ spec:
                       object.status.conditions.filter(c, c.type == 'Accepted')[0].status : ''
             - value: |
                 object.status.conditions.exists(c, c.type == 'Programmed') ?
-                  double(timestamp(object.status.conditions.filter(c, c.type == 'Programmed')[0].lastTransitionTime).getSeconds()) :
+                  double(int(timestamp(object.status.conditions.filter(c, c.type == 'Programmed')[0].lastTransitionTime))) :
                   0.0
               labels:
                 - name: name

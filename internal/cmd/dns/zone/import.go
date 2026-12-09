@@ -20,10 +20,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/bind"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/rdata"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/util"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/cmd/dns/bind"
+	"go.miloapis.com/dns/internal/cmd/dns/rdata"
+	"go.miloapis.com/dns/internal/cmd/dns/util"
 )
 
 // discoveryTypes is what the DNSZoneDiscovery controller queries. It is
@@ -104,6 +104,7 @@ func importCommand() *cobra.Command {
 		"Validate against the API server without writing anything")
 	cmd.Flags().DurationVar(&timeout, "timeout", 2*time.Minute,
 		"How long to wait for --discover to finish")
+	util.AddVPCFlag(cmd.Flags())
 	return cmd
 }
 
@@ -150,7 +151,7 @@ func runImport(cmd *cobra.Command, domain string, opts importOptions) error {
 		return err
 	}
 
-	zone, err := getZone(ctx, c, util.ProjectFromCmd(cmd), domain)
+	zone, err := getZone(ctx, c, util.ProjectFromCmd(cmd), domain, util.VPCFromCmd(cmd))
 	if err != nil {
 		return err
 	}
@@ -184,7 +185,7 @@ func runImport(cmd *cobra.Command, domain string, opts importOptions) error {
 		if !util.AssumeYes(cmd) {
 			prompt := fmt.Sprintf(
 				"--replace will discard the existing records of every type in the input for %s. Continue?",
-				zone.Spec.DomainName)
+				util.ZoneLabel(zone))
 			ok, cerr := util.ConfirmYesNo(cmd.InOrStdin(), errOut, prompt, false)
 			if cerr != nil {
 				return cerr
@@ -966,7 +967,7 @@ func gatewayOwned(set *dnsv1alpha1.DNSRecordSet) (bool, string) {
 //
 // The apex test goes through rdata.FQDN rather than rdata.IsApex, because the
 // backend keys an RRset on the qualified name: "@", "" and "example.com." are
-// one owner to pdns.QualifyOwner, and the CRD's name pattern admits all three.
+// one owner to ownername.Qualify, and the CRD's name pattern admits all three.
 // Testing the literal string would let a platform record stored under any
 // spelling but "@" walk straight past this guard — and the input most likely to
 // carry another spelling is `--discover`, whose records come from the old
@@ -1005,7 +1006,7 @@ func indexOfEntry(
 
 // ownerEqual compares two owner names the way the backend will.
 //
-// pdns.QualifyOwner keys an RRset on the qualified name, so "www" and
+// ownername.Qualify keys an RRset on the qualified name, so "www" and
 // "www.example.com." are one owner and a literal comparison sees two. Getting
 // this wrong does not merely miss a match: the file's record is appended beside
 // the stored one, and ValidateEntriesInZone — which does group by FQDN —

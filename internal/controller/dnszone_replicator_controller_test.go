@@ -9,7 +9,7 @@ import (
 	"time"
 
 	networkingv1alpha "go.datum.net/network-services-operator/api/v1alpha"
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -331,6 +331,131 @@ func TestDNSZoneReplicatorIsDomainVerified(t *testing.T) {
 			t.Fatal("expected no domain to mean not verified")
 		}
 	})
+
+	// A per-run subdomain of a domain the project already owns is the shape
+	// that stopped provisioning when the gate landed: the project has proven
+	// the parent, so the child needs no proof of its own.
+	t.Run("subdomain of a verified domain", func(t *testing.T) {
+		t.Parallel()
+		verified, err := r.isDomainVerified(context.Background(), fakeClient, ns, "child.verified.example.com")
+		if err != nil {
+			t.Fatalf("isDomainVerified: %v", err)
+		}
+		if !verified {
+			t.Fatal("expected a subdomain of a verified domain to be verified")
+		}
+	})
+
+	t.Run("deep subdomain of a verified domain", func(t *testing.T) {
+		t.Parallel()
+		verified, err := r.isDomainVerified(context.Background(), fakeClient, ns, "a.b.verified.example.com")
+		if err != nil {
+			t.Fatalf("isDomainVerified: %v", err)
+		}
+		if !verified {
+			t.Fatal("expected a deep subdomain of a verified domain to be verified")
+		}
+	})
+
+	t.Run("subdomain of a pending domain", func(t *testing.T) {
+		t.Parallel()
+		verified, err := r.isDomainVerified(context.Background(), fakeClient, ns, "child.pending.example.com")
+		if err != nil {
+			t.Fatalf("isDomainVerified: %v", err)
+		}
+		if verified {
+			t.Fatal("expected a subdomain of an unverified domain to stay unverified")
+		}
+	})
+
+	t.Run("shared suffix is not a parent", func(t *testing.T) {
+		t.Parallel()
+		verified, err := r.isDomainVerified(context.Background(), fakeClient, ns, "notverified.example.com")
+		if err != nil {
+			t.Fatalf("isDomainVerified: %v", err)
+		}
+		if verified {
+			t.Fatal("expected a name merely sharing a suffix to stay unverified")
+		}
+	})
+
+	t.Run("verified domain in another namespace", func(t *testing.T) {
+		t.Parallel()
+		verified, err := r.isDomainVerified(context.Background(), fakeClient, "other", "child.verified.example.com")
+		if err != nil {
+			t.Fatalf("isDomainVerified: %v", err)
+		}
+		if verified {
+			t.Fatal("expected another project's proof not to carry over")
+		}
+	})
+}
+
+// TestDNSZoneReplicatorEnsureDomainRefPublishesBeforeTheGate covers the link a
+// zone needs while it is still held back: ownership verification finds zones
+// through status.domainRef, so a zone waiting on verification with no link is
+// invisible to the check that would release it.
+func TestDNSZoneReplicatorEnsureDomainRefPublishesBeforeTheGate(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := dnsv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add dns scheme: %v", err)
+	}
+	if err := networkingv1alpha.AddToScheme(scheme); err != nil {
+		t.Fatalf("add networking scheme: %v", err)
+	}
+
+	zone := &dnsv1alpha1.DNSZone{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pending-zone", Generation: 1},
+		Spec: dnsv1alpha1.DNSZoneSpec{
+			DomainName:       "pending.example.com",
+			DNSZoneClassName: "pdns",
+		},
+	}
+	domain := &networkingv1alpha.Domain{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pending.example.com"},
+		Spec:       networkingv1alpha.DomainSpec{DomainName: "pending.example.com"},
+		Status: networkingv1alpha.DomainStatus{
+			Conditions: []metav1.Condition{
+				{Type: networkingv1alpha.DomainConditionVerified, Status: metav1.ConditionFalse},
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&dnsv1alpha1.DNSZone{}).
+		WithObjects(zone, domain).
+		WithIndex(&networkingv1alpha.Domain{}, "spec.domainName", func(obj client.Object) []string {
+			d := obj.(*networkingv1alpha.Domain)
+			if d.Spec.DomainName == "" {
+				return nil
+			}
+			return []string{d.Spec.DomainName}
+		}).
+		Build()
+
+	r := &DNSZoneReplicator{}
+
+	if err := r.ensureDomainRef(context.Background(), fakeClient, zone); err != nil {
+		t.Fatalf("ensureDomainRef: %v", err)
+	}
+
+	var stored dnsv1alpha1.DNSZone
+	if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(zone), &stored); err != nil {
+		t.Fatalf("get stored zone: %v", err)
+	}
+	if stored.Status.DomainRef == nil {
+		t.Fatal("expected the zone to publish its Domain link while unverified")
+	}
+	if stored.Status.DomainRef.Name != domain.Name {
+		t.Fatalf("DomainRef.Name = %q, want %q", stored.Status.DomainRef.Name, domain.Name)
+	}
+
+	if err := r.ensureDomainRef(context.Background(), fakeClient, zone); err != nil {
+		t.Fatalf("ensureDomainRef (repeat): %v", err)
+	}
 }
 
 func statusEqualIgnoringTransitionTime(a, b dnsv1alpha1.DNSZoneStatus) bool {
@@ -520,4 +645,64 @@ func TestCleanupReleasesAZoneWithLegacyAccounting(t *testing.T) {
 	if err == nil {
 		t.Fatalf("the accounting configmap survived teardown, so the domain stays claimed forever")
 	}
+}
+
+func TestMarkPendingDomainVerificationPublishesClassNameservers(t *testing.T) {
+	t.Parallel()
+
+	staticClass := dnsv1alpha1.DNSZoneClass{
+		Spec: dnsv1alpha1.DNSZoneClassSpec{
+			NameServerPolicy: &dnsv1alpha1.NameServerPolicy{
+				Mode:   dnsv1alpha1.NameServerPolicyModeStatic,
+				Static: &dnsv1alpha1.StaticNS{Servers: []string{"ns2.example.net", "ns1.example.net"}},
+			},
+		},
+	}
+
+	tests := []struct {
+		name        string
+		class       dnsv1alpha1.DNSZoneClass
+		existingNS  []string
+		wantNS      []string
+		wantChanged bool
+	}{
+		{
+			name:        "publishes the class nameservers on a new zone",
+			class:       staticClass,
+			wantNS:      []string{"ns1.example.net", "ns2.example.net"},
+			wantChanged: true,
+		},
+		{
+			name:        "class without static nameservers publishes none",
+			class:       dnsv1alpha1.DNSZoneClass{},
+			wantChanged: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			zone := &dnsv1alpha1.DNSZone{Status: dnsv1alpha1.DNSZoneStatus{Nameservers: tt.existingNS}}
+
+			if changed := markPendingDomainVerification(zone, tt.class); changed != tt.wantChanged {
+				t.Fatalf("changed = %v, want %v", changed, tt.wantChanged)
+			}
+			if !reflect.DeepEqual(zone.Status.Nameservers, tt.wantNS) {
+				t.Fatalf("nameservers = %v, want %v", zone.Status.Nameservers, tt.wantNS)
+			}
+			cond := apimeta.FindStatusCondition(zone.Status.Conditions, CondAccepted)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonPendingDomainVerification {
+				t.Fatalf("Accepted condition = %+v, want False/%s", cond, ReasonPendingDomainVerification)
+			}
+		})
+	}
+
+	t.Run("a second pass changes nothing", func(t *testing.T) {
+		t.Parallel()
+		zone := &dnsv1alpha1.DNSZone{}
+		markPendingDomainVerification(zone, staticClass)
+		if markPendingDomainVerification(zone, staticClass) {
+			t.Fatal("expected no change on an already-marked zone")
+		}
+	})
 }

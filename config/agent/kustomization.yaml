@@ -2,6 +2,7 @@ namespace: dns-agent-system
 
 resources:
 - ../crd
+- ../crd-authoritative
 - ../rbac
 - manager.yaml
 - pdns-service.yaml
@@ -23,6 +24,6 @@ configMapGenerator:
     - recursor.conf
 
 images:
-- name: ghcr.io/datum-cloud/dns-operator
-  newName: ghcr.io/datum-cloud/dns-operator
+- name: ghcr.io/datum-cloud/dns
+  newName: ghcr.io/datum-cloud/dns
   newTag: latest

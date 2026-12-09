@@ -43,8 +43,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/util"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/cmd/dns/util"
 )
 
 // Fixed identifiers the harness injects, so assertions can name them.
@@ -126,7 +126,7 @@ func run(m *testing.M) (int, error) {
 	}
 	h.cfg, err = h.env.Start()
 	if err != nil {
-		return 0, fmt.Errorf("starting envtest (run `make setup-envtest`): %w", err)
+		return 0, fmt.Errorf("starting envtest (run `task setup-envtest`): %w", err)
 	}
 	defer func() { _ = h.env.Stop() }()
 

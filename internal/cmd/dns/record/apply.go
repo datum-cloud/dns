@@ -15,10 +15,10 @@ import (
 	"github.com/spf13/cobra"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/bind"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/rdata"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/util"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/cmd/dns/bind"
+	"go.miloapis.com/dns/internal/cmd/dns/rdata"
+	"go.miloapis.com/dns/internal/cmd/dns/util"
 )
 
 // Diff vocabulary, shared with the compute plugin: two-space indent, "+" for an
@@ -123,7 +123,7 @@ func runApply(cmd *cobra.Command, domain, file string, prune, dryRun bool) error
 		return err
 	}
 
-	zone, err := resolveZone(ctx, c, domain)
+	zone, err := resolveZone(ctx, c, domain, util.VPCFromCmd(cmd))
 	if err != nil {
 		return err
 	}
@@ -171,7 +171,7 @@ func confirmApply(cmd *cobra.Command, zone *dnsv1alpha1.DNSZone, plan *plan, err
 	}
 	ok, err := util.ConfirmYesNo(cmd.InOrStdin(), errOut,
 		fmt.Sprintf("Apply %d %s to %s?",
-			len(plan.changes), pluralize(len(plan.changes), "change"), zone.Spec.DomainName),
+			len(plan.changes), pluralize(len(plan.changes), "change"), util.ZoneLabel(zone)),
 		false)
 	if err != nil {
 		return err
@@ -791,7 +791,7 @@ func indexOfEntry(
 
 // sameOwnerName compares two owner names the way the backend will.
 //
-// pdns.QualifyOwner keys an RRset on the qualified name, so "www" and
+// ownername.Qualify keys an RRset on the qualified name, so "www" and
 // "www.example.com." are one owner, as are "@", "" and "example.com.". The CRD
 // name pattern admits every one of those spellings, and comparing the literal
 // strings sees two owners where the backend sees one: the diff then shows an

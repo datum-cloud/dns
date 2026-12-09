@@ -51,7 +51,7 @@ Two details in there are load-bearing and easy to undo by accident. `set -o pipe
 
 ### Group 0 — build and dispatch `[READ]`
 
-That the thing under test is the thing that ships. `make build-plugin` produces `bin/datumctl-dns`; the binary answers `--plugin-manifest` **before** Cobra parses anything, which is the SDK contract that lets the host discover a plugin whose flags it does not understand; and the host dispatches to it out of `DATUMCTL_PLUGINS_DIR`, so the run never depends on what happens to be installed in `~/.datumctl`. `dns version` must work without an entitlement or a project, because a version check that needs a working control plane is useless for debugging one.
+That the thing under test is the thing that ships. `task build-plugin` produces `bin/datumctl-dns`; the binary answers `--plugin-manifest` **before** Cobra parses anything, which is the SDK contract that lets the host discover a plugin whose flags it does not understand; and the host dispatches to it out of `DATUMCTL_PLUGINS_DIR`, so the run never depends on what happens to be installed in `~/.datumctl`. `dns version` must work without an entitlement or a project, because a version check that needs a working control plane is useless for debugging one.
 
 ### Group 1 — error contract `[READ]`
 
@@ -99,7 +99,7 @@ The record surface's load-bearing behaviours.
 
 This is the group worth reading closely. Every case here is a mistake the API server accepts and the DNS backend then mishandles, which is why the CLI has to catch it.
 
-**4.1 — the zone-suffix trap.** `pdns.QualifyOwner` appends the zone to any name without a trailing dot, so `www.example.com` in zone `example.com` becomes `www.example.com.example.com.` The step asserts exit 2, the error naming the real problem, a `Fix:` offering *both* remedies (the bare label and the absolute spelling), and — separately — that no record was created.
+**4.1 — the zone-suffix trap.** `ownername.Qualify` appends the zone to any name without a trailing dot, so `www.example.com` in zone `example.com` becomes `www.example.com.example.com.` The step asserts exit 2, the error naming the real problem, a `Fix:` offering *both* remedies (the bare label and the absolute spelling), and — separately — that no record was created.
 
 **4.2 — a target without its trailing dot.** `qualifyIfNeeded` absolutizes a target by appending a dot and nothing else, so a relative `lb` becomes the root-relative `lb.`, never `lb.<zone>.` There is no spelling of a zone-relative target that behaves the way a user expects, which is why the rule is "always absolute" rather than "we will guess".
 

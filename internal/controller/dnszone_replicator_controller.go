@@ -4,7 +4,10 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -30,9 +33,9 @@ import (
 	mcsource "sigs.k8s.io/multicluster-runtime/pkg/source"
 
 	networkingv1alpha "go.datum.net/network-services-operator/api/v1alpha"
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	dnsutils "go.miloapis.com/dns-operator/internal/dns/utils"
-	downstreamclient "go.miloapis.com/dns-operator/internal/downstreamclient"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	dnsutils "go.miloapis.com/dns/internal/dns/utils"
+	downstreamclient "go.miloapis.com/dns/internal/downstreamclient"
 )
 
 type DNSZoneReplicator struct {
@@ -40,9 +43,20 @@ type DNSZoneReplicator struct {
 	DownstreamClient client.Client
 	// AccountingNamespace is the downstream namespace used for DNSZone ownership accounting.
 	AccountingNamespace string
+	// ZoneClaims admits zones through claim sets when set. Nil admits by
+	// exact name only.
+	ZoneClaims *ZoneClaims
+	// ServeBeforeVerification provisions admitted zones without waiting for
+	// their domain to be verified.
+	ServeBeforeVerification bool
 }
 
 const dnsZoneFinalizer = "dns.networking.miloapis.com/finalize-dnszone"
+
+// servedBeforeVerificationAnnotation marks a shadow created while
+// ServeBeforeVerification was on. Only such a shadow is removed once the gate is
+// back on and its domain is still unverified.
+const servedBeforeVerificationAnnotation = "dns.networking.miloapis.com/served-before-verification"
 
 // +kubebuilder:rbac:groups=dns.networking.miloapis.com,resources=dnszones,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=dns.networking.miloapis.com,resources=dnszones/status,verbs=get;update;patch
@@ -51,24 +65,36 @@ const dnsZoneFinalizer = "dns.networking.miloapis.com/finalize-dnszone"
 // +kubebuilder:rbac:groups=dns.networking.miloapis.com,resources=dnsrecordsets/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=networking.datumapis.com,resources=domains,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.datumapis.com,resources=domains/status,verbs=get;list;watch
+// +kubebuilder:rbac:groups=dns.networking.miloapis.com,resources=zoneclaimsets,verbs=get;create;update
 // +kubebuilder:rbac:groups=core,resources=namespaces,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
+func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Request) (result ctrl.Result, err error) {
+	admitted := false
+	defer func() {
+		if admitted && err == nil && result.IsZero() {
+			result.RequeueAfter = zoneClaimRetryInterval
+		}
+	}()
 	lg := log.FromContext(ctx).WithValues("cluster", req.ClusterName, "namespace", req.Namespace, "name", req.Name)
 	ctx = log.IntoContext(ctx, lg)
-	lg.Info("reconcile start")
+	lg.V(1).Info("reconcile start")
 
 	upstreamCl, err := r.mgr.GetCluster(ctx, req.ClusterName)
 	if err != nil {
-		return ctrl.Result{}, err
+		return getClusterErrorResult(ctx, r.mgr, err)
 	}
 
 	// 1) Fetch upstream
 	upstream, err := r.fetchUpstream(ctx, upstreamCl, req.NamespacedName)
 	if err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// Private zones must not claim a public apex or enter public replication.
+	if upstream.Spec.Visibility == dnsv1alpha1.DNSZoneVisibilityPrivate {
+		return ctrl.Result{}, nil
 	}
 
 	// Build a typed clientset from the upstream cluster REST config so we can
@@ -132,6 +158,12 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 
 			// Cleanup zone accounting configmap once downstream is confirmed gone
 			lg.Info("downstream DNSZone confirmed deleted", "namespace", md.Namespace, "name", md.Name)
+			if r.ZoneClaims != nil {
+				if err := r.ZoneClaims.Release(ctx, zoneClaimFor(string(req.ClusterName), &upstream)); err != nil {
+					lg.Error(err, "failed to release zone claim; will retry")
+					return ctrl.Result{}, err
+				}
+			}
 			owner := fmt.Sprintf("%s/%s/%s", req.ClusterName, upstream.Namespace, upstream.Name)
 			if cerr := r.cleanupZoneAccounting(ctx, &upstream, owner); cerr != nil && !apierrors.IsNotFound(cerr) {
 				lg.Error(cerr, "failed to cleanup accounting configmap; will retry")
@@ -194,6 +226,25 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 		return ctrl.Result{}, err
 	}
 
+	// Claims decide before the exact-name record, so a refused zone never
+	// takes the record from a project that holds the name.
+	serving := false
+	if r.ZoneClaims != nil {
+		var serr error
+		if serving, serr = r.shadowServing(ctx, strategy, &upstream); serr != nil {
+			return ctrl.Result{}, serr
+		}
+		res, ok, cerr := r.admitZoneClaim(ctx, upstreamCl.GetClient(), strategy, eventClient, string(req.ClusterName), &upstream, serving)
+		if cerr != nil || !ok {
+			if cerr == nil {
+				cerr = r.withdrawUnverifiedShadow(ctx, upstreamCl.GetClient(), strategy, &upstream)
+			}
+			return res, cerr
+		}
+		// A release or a dropped claim can demote this zone without touching it.
+		admitted = true
+	}
+
 	// 3) Ensure downstream shadow (only after class presence check)
 	owner := fmt.Sprintf("%s/%s/%s", req.ClusterName, upstream.Namespace, upstream.Name)
 	if owned, aerr := r.ensureZoneAccounting(ctx, &upstream, owner); aerr != nil {
@@ -238,6 +289,9 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 				upstream.Name,
 			)
 		}
+		if r.ZoneClaims != nil {
+			return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, nil
+		}
 		return ctrl.Result{}, nil
 	}
 	// Ensure a matching Domain exists in the upstream cluster for this zone's domain name.
@@ -247,36 +301,64 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 	if err := r.ensureDomain(ctx, upstreamCl.GetClient(), &upstream); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.ensureDomainRef(ctx, upstreamCl.GetClient(), &upstream); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// Never provision DNS for a domain the requester hasn't proven they own.
 	// Without this gate, any syntactically valid domain name gets a live PowerDNS
 	// zone immediately, letting a tenant claim (and serve real traffic for) a
-	// domain someone else already controls.
-	verified, verr := r.isDomainVerified(ctx, upstreamCl.GetClient(), upstream.Namespace, upstream.Spec.DomainName)
-	if verr != nil {
-		return ctrl.Result{}, verr
-	}
-	if !verified {
-		base := upstream.DeepCopy()
-		msg := "Waiting for domain ownership verification before provisioning DNS"
-		if apimeta.SetStatusCondition(&upstream.Status.Conditions, metav1.Condition{
-			Type:               CondAccepted,
-			Status:             metav1.ConditionFalse,
-			Reason:             ReasonPendingDomainVerification,
-			Message:            msg,
-			ObservedGeneration: upstream.Generation,
-			LastTransitionTime: metav1.NewTime(time.Now()),
-		}) {
-			if perr := upstreamCl.GetClient().Status().Patch(ctx, &upstream, client.MergeFrom(base)); perr != nil {
-				return ctrl.Result{}, perr
-			}
+	// domain someone else already controls. Turning it off is safe only behind
+	// zone claims, which startup enforces.
+	if !r.ServeBeforeVerification {
+		verified, verr := r.isDomainVerified(ctx, upstreamCl.GetClient(), upstream.Namespace, upstream.Spec.DomainName)
+		if verr != nil {
+			return ctrl.Result{}, verr
 		}
-		lg.Info("domain not yet verified; deferring DNS provisioning", "domain", upstream.Spec.DomainName)
-		return ctrl.Result{}, nil
+		if !verified {
+			serving, derr := r.deleteShadowServedBeforeVerification(ctx, strategy, &upstream)
+			if derr != nil {
+				return ctrl.Result{}, derr
+			}
+			base := upstream.DeepCopy()
+			changed := markPendingDomainVerification(&upstream, zoneClass)
+			if !serving && apimeta.IsStatusConditionTrue(upstream.Status.Conditions, CondProgrammed) {
+				apimeta.SetStatusCondition(&upstream.Status.Conditions, metav1.Condition{
+					Type:               CondProgrammed,
+					Status:             metav1.ConditionFalse,
+					Reason:             ReasonPendingDomainVerification,
+					Message:            "Waiting for domain ownership verification before serving DNS",
+					ObservedGeneration: upstream.Generation,
+					LastTransitionTime: metav1.NewTime(time.Now()),
+				})
+				changed = true
+			}
+			if changed {
+				if perr := upstreamCl.GetClient().Status().Patch(ctx, &upstream, client.MergeFrom(base)); perr != nil {
+					return ctrl.Result{}, perr
+				}
+			}
+			lg.Info("domain not yet verified; deferring DNS provisioning", "domain", upstream.Spec.DomainName)
+			return ctrl.Result{}, nil
+		}
 	}
 
 	if _, err = r.ensureDownstreamZone(ctx, strategy, &upstream); err != nil {
+		if errors.Is(err, errDownstreamTerminating) {
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
+		}
 		return ctrl.Result{}, err
+	}
+	if r.ZoneClaims != nil {
+		// Admission and shadow creation aren't atomic: a demotion or an
+		// overlapping zone's handoff between them withdraws the shadow.
+		res, ok, cerr := r.admitZoneClaim(ctx, upstreamCl.GetClient(), strategy, eventClient, string(req.ClusterName), &upstream, serving)
+		if cerr != nil || !ok {
+			if cerr == nil {
+				_, cerr = r.deleteShadowZone(ctx, strategy, &upstream)
+			}
+			return res, cerr
+		}
 	}
 
 	// 4) First, refresh upstream status from downstream (populate nameservers)
@@ -371,21 +453,41 @@ func (r *DNSZoneReplicator) ensureDownstreamZone(ctx context.Context, strategy d
 		return controllerutil.OperationResultNone, err
 	}
 
+	if err := checkDownstreamNamespace(ctx, strategy.GetClient(), md.Namespace); err != nil {
+		return controllerutil.OperationResultNone, err
+	}
+
 	shadow := dnsv1alpha1.DNSZone{}
 	shadow.SetNamespace(md.Namespace)
 	shadow.SetName(md.Name)
 
 	res, cErr := controllerutil.CreateOrPatch(ctx, strategy.GetClient(), &shadow, func() error {
+		if !shadow.DeletionTimestamp.IsZero() {
+			return errDownstreamTerminating
+		}
+		servedBeforeVerification := r.ServeBeforeVerification &&
+			(isServedBeforeVerification(&shadow) || shadow.ResourceVersion == "")
 		shadow.Annotations = md.Annotations
+		if servedBeforeVerification {
+			shadow.Annotations = maps.Clone(md.Annotations)
+			if shadow.Annotations == nil {
+				shadow.Annotations = map[string]string{}
+			}
+			shadow.Annotations[servedBeforeVerificationAnnotation] = "true"
+		}
 		if !equality.Semantic.DeepEqual(shadow.Spec, upstream.Spec) {
 			shadow.Spec = upstream.Spec
 		}
 		return strategy.SetControllerReference(ctx, upstream, &shadow)
 	})
 	if cErr != nil {
-		return res, cErr
+		return res, downstreamTerminationError(cErr)
 	}
-	log.FromContext(ctx).Info("ensured downstream DNSZone", "operation", res, "namespace", shadow.Namespace, "name", shadow.Name)
+	ensuredLog := log.FromContext(ctx)
+	if res == controllerutil.OperationResultNone {
+		ensuredLog = ensuredLog.V(1)
+	}
+	ensuredLog.Info("ensured downstream DNSZone", "operation", res, "namespace", shadow.Namespace, "name", shadow.Name)
 	return res, nil
 }
 
@@ -487,7 +589,11 @@ func (r *DNSZoneReplicator) ensureZoneAccounting(ctx context.Context, upstream *
 	// Exists: check ownership
 	stored := cm.Data["owner"]
 	owned := sameZoneOwner(stored, owner)
-	log.FromContext(ctx).Info("zone accounting found (downstream)", "namespace", ns, "configmap", cm.Name, "owned", owned, "owner", stored)
+	foundLog := log.FromContext(ctx)
+	if owned {
+		foundLog = foundLog.V(1)
+	}
+	foundLog.Info("zone accounting found (downstream)", "namespace", ns, "configmap", cm.Name, "owned", owned, "owner", stored)
 	if owned && stored != owner {
 		r.adoptZoneOwner(ctx, &cm, owner)
 	}
@@ -554,8 +660,8 @@ func (r *DNSZoneReplicator) ensureSOARecordSet(ctx context.Context, c client.Cli
 	); err != nil {
 		return err
 	}
-	if len(existingList.Items) > 0 {
-		log.FromContext(ctx).Info("SOA DNSRecordSet already present; skipping create", "namespace", upstream.Namespace, "dnsZone", upstream.Name)
+	if hasApexRecordSet(existingList.Items, upstream.Spec.DomainName) {
+		log.FromContext(ctx).V(1).Info("SOA DNSRecordSet already present; skipping create", "namespace", upstream.Namespace, "dnsZone", upstream.Name)
 		return nil
 	}
 
@@ -578,7 +684,7 @@ func (r *DNSZoneReplicator) ensureSOARecordSet(ctx context.Context, c client.Cli
 		}},
 	}
 	log.FromContext(ctx).Info("creating default SOA DNSRecordSet (upstream)", "namespace", newObj.Namespace, "dnsZone", upstream.Name)
-	return c.Create(ctx, &newObj)
+	return createApexRecordSet(ctx, c, &newObj, upstream.Spec.DomainName)
 }
 
 // ensureNSRecordSet ensures a root NS recordset reflecting nameservers from the upstream status.
@@ -602,8 +708,8 @@ func (r *DNSZoneReplicator) ensureNSRecordSet(ctx context.Context, c client.Clie
 	); err != nil {
 		return err
 	}
-	if len(existingList.Items) > 0 {
-		log.FromContext(ctx).Info("NS DNSRecordSet already present; skipping create", "namespace", upstream.Namespace, "dnsZone", upstream.Name)
+	if hasApexRecordSet(existingList.Items, upstream.Spec.DomainName) {
+		log.FromContext(ctx).V(1).Info("NS DNSRecordSet already present; skipping create", "namespace", upstream.Namespace, "dnsZone", upstream.Name)
 		return nil
 	}
 
@@ -625,7 +731,46 @@ func (r *DNSZoneReplicator) ensureNSRecordSet(ctx context.Context, c client.Clie
 		Records:    records,
 	}
 	log.FromContext(ctx).Info("creating default NS DNSRecordSet (upstream)", "namespace", newObj.Namespace, "dnsZone", upstream.Name)
-	return c.Create(ctx, &newObj)
+	return createApexRecordSet(ctx, c, &newObj, upstream.Spec.DomainName)
+}
+
+// hasApexRecordSet excludes delegations: an NS record below the apex does not
+// supply the zone's own nameservers.
+func hasApexRecordSet(items []dnsv1alpha1.DNSRecordSet, zoneDomain string) bool {
+	for _, item := range items {
+		for _, record := range item.Spec.Records {
+			if record.Name == "@" || (zoneDomain != "" && strings.EqualFold(strings.TrimSuffix(record.Name, "."), strings.TrimSuffix(zoneDomain, "."))) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// createApexRecordSet preserves a user record occupying the legacy default name.
+// A parent-zone delegation can legitimately have the same name as a child
+// zone's default NS record. Use a bounded, deterministic fallback in that case.
+func createApexRecordSet(ctx context.Context, c client.Client, desired *dnsv1alpha1.DNSRecordSet, zoneDomain string) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		err := c.Create(ctx, desired)
+		if !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+		var existing dnsv1alpha1.DNSRecordSet
+		if err := c.Get(ctx, client.ObjectKeyFromObject(desired), &existing); err != nil {
+			return err
+		}
+		if existing.Spec.DNSZoneRef == desired.Spec.DNSZoneRef && existing.Spec.RecordType == desired.Spec.RecordType && hasApexRecordSet([]dnsv1alpha1.DNSRecordSet{existing}, zoneDomain) {
+			return nil
+		}
+		if attempt == 1 {
+			return fmt.Errorf("default apex record name %q is occupied by an unrelated record", desired.Name)
+		}
+		digest := sha256.Sum256([]byte(desired.Namespace + "/" + desired.Spec.DNSZoneRef.Name + "/" + string(desired.Spec.RecordType)))
+		desired.Name = fmt.Sprintf("dnszone-apex-%x", digest[:16])
+		log.FromContext(ctx).Info("default apex name occupied; using fallback", "dnsZone", desired.Spec.DNSZoneRef.Name, "recordType", desired.Spec.RecordType, "recordSet", desired.Name)
+	}
+	return nil
 }
 
 // updateStatus owns the upstream status synthesis: Accepted/Programmed, Nameservers.
@@ -642,7 +787,9 @@ func (r *DNSZoneReplicator) updateStatus(ctx context.Context, c client.Client, s
 			if err := r.DownstreamClient.Get(ctx, client.ObjectKey{Namespace: md.Namespace, Name: md.Name}, &shadow); err == nil {
 				currentNS := dnsutils.NormalizeStringSlice(upstream.Status.Nameservers)
 				desiredNS := dnsutils.NormalizeStringSlice(shadow.Status.Nameservers)
-				if !equality.Semantic.DeepEqual(currentNS, desiredNS) {
+				// A shadow that hasn't reported yet must not blank the class
+				// nameservers published while the zone waited on verification.
+				if len(desiredNS) > 0 && !equality.Semantic.DeepEqual(currentNS, desiredNS) {
 					upstream.Status.Nameservers = desiredNS
 					changed = true
 				}
@@ -650,34 +797,9 @@ func (r *DNSZoneReplicator) updateStatus(ctx context.Context, c client.Client, s
 		}
 	}
 
-	// DomainRef: populate from upstream Domain object that matches spec.domainName.
-	var dlist networkingv1alpha.DomainList
-	if err := c.List(
-		ctx,
-		&dlist,
-		client.InNamespace(upstream.Namespace),
-		client.MatchingFieldsSelector{Selector: fields.OneTermEqualSelector("spec.domainName", upstream.Spec.DomainName)},
-	); err != nil {
+	newRef, err := r.desiredDomainRef(ctx, c, upstream)
+	if err != nil {
 		return err
-	}
-	var newRef *dnsv1alpha1.DomainRef
-	if len(dlist.Items) > 0 {
-		// Try to find one thats verified first else pick the first one.
-		indx := 0
-		for i, d := range dlist.Items {
-			if apimeta.IsStatusConditionTrue(d.Status.Conditions, networkingv1alpha.DomainConditionVerified) {
-				indx = i
-				break
-			}
-		}
-
-		d := dlist.Items[indx]
-		newRef = &dnsv1alpha1.DomainRef{
-			Name: d.Name,
-			Status: dnsv1alpha1.DomainRefStatus{
-				Nameservers: normalizeDomainNameservers(d.Status.Nameservers),
-			},
-		}
 	}
 	if !equality.Semantic.DeepEqual(normalizeDomainRef(upstream.Status.DomainRef), newRef) {
 		upstream.Status.DomainRef = newRef
@@ -725,6 +847,9 @@ func (r *DNSZoneReplicator) updateStatus(ctx context.Context, c client.Client, s
 		haveSOA := false
 		haveNS := false
 		for i := range rsList.Items {
+			if !hasApexRecordSet(rsList.Items[i:i+1], upstream.Spec.DomainName) {
+				continue
+			}
 			if rsList.Items[i].Spec.RecordType == dnsv1alpha1.RRTypeSOA {
 				haveSOA = true
 			}
@@ -795,7 +920,7 @@ func (r *DNSZoneReplicator) ensureDomain(ctx context.Context, c client.Client, u
 		return err
 	}
 	if len(existing.Items) > 0 {
-		log.FromContext(ctx).Info("Domain already exists for DNSZone; skipping create", "namespace", upstream.Namespace, "domainName", upstream.Spec.DomainName)
+		log.FromContext(ctx).V(1).Info("Domain already exists for DNSZone; skipping create", "namespace", upstream.Namespace, "domainName", upstream.Spec.DomainName)
 		return nil
 	}
 	newDomain := networkingv1alpha.Domain{}
@@ -806,21 +931,111 @@ func (r *DNSZoneReplicator) ensureDomain(ctx context.Context, c client.Client, u
 	return c.Create(ctx, &newDomain)
 }
 
-// isDomainVerified reports whether a Domain matching domainName in namespace
-// has completed ownership verification. A domain with no matching Domain yet
-// (e.g. the object was just created and hasn't reconciled) is treated as
-// unverified.
-func (r *DNSZoneReplicator) isDomainVerified(ctx context.Context, c client.Client, namespace, domainName string) (bool, error) {
+// desiredDomainRef resolves the Domain the zone should point at, or nil when no
+// Domain exists for the zone's domain name yet.
+func (r *DNSZoneReplicator) desiredDomainRef(ctx context.Context, c client.Client, upstream *dnsv1alpha1.DNSZone) (*dnsv1alpha1.DomainRef, error) {
 	var dlist networkingv1alpha.DomainList
 	if err := c.List(
 		ctx,
 		&dlist,
-		client.InNamespace(namespace),
-		client.MatchingFieldsSelector{Selector: fields.OneTermEqualSelector("spec.domainName", domainName)},
+		client.InNamespace(upstream.Namespace),
+		client.MatchingFieldsSelector{Selector: fields.OneTermEqualSelector("spec.domainName", upstream.Spec.DomainName)},
 	); err != nil {
+		return nil, err
+	}
+	if len(dlist.Items) == 0 {
+		return nil, nil
+	}
+	// Prefer a verified Domain, otherwise take the first.
+	indx := 0
+	for i, d := range dlist.Items {
+		if apimeta.IsStatusConditionTrue(d.Status.Conditions, networkingv1alpha.DomainConditionVerified) {
+			indx = i
+			break
+		}
+	}
+	d := dlist.Items[indx]
+	return &dnsv1alpha1.DomainRef{
+		Name: d.Name,
+		Status: dnsv1alpha1.DomainRefStatus{
+			Nameservers: normalizeDomainNameservers(d.Status.Nameservers),
+		},
+	}, nil
+}
+
+// ensureDomainRef publishes the zone's link to its Domain before the
+// verification gate runs. Ownership verification finds candidate zones through
+// status.domainRef, so a zone the gate holds back without that link is
+// invisible to the check that would release it.
+func (r *DNSZoneReplicator) ensureDomainRef(ctx context.Context, c client.Client, upstream *dnsv1alpha1.DNSZone) error {
+	desired, err := r.desiredDomainRef(ctx, c, upstream)
+	if err != nil {
+		return err
+	}
+	if equality.Semantic.DeepEqual(normalizeDomainRef(upstream.Status.DomainRef), desired) {
+		return nil
+	}
+	base := upstream.DeepCopy()
+	upstream.Status.DomainRef = desired
+	return c.Status().Patch(ctx, upstream, client.MergeFrom(base))
+}
+
+func isServedBeforeVerification(shadow *dnsv1alpha1.DNSZone) bool {
+	return shadow.Annotations[servedBeforeVerificationAnnotation] == "true"
+}
+
+func (r *DNSZoneReplicator) withdrawUnverifiedShadow(ctx context.Context, c client.Client, strategy downstreamclient.ResourceStrategy, upstream *dnsv1alpha1.DNSZone) error {
+	if r.ServeBeforeVerification {
+		return nil
+	}
+	verified, err := r.isDomainVerified(ctx, c, upstream.Namespace, upstream.Spec.DomainName)
+	if err != nil || verified {
+		return err
+	}
+	_, err = r.deleteShadowServedBeforeVerification(ctx, strategy, upstream)
+	return err
+}
+
+// deleteShadowServedBeforeVerification deletes the zone's shadow when it carries
+// servedBeforeVerificationAnnotation, and reports whether a shadow remains.
+func (r *DNSZoneReplicator) deleteShadowServedBeforeVerification(ctx context.Context, strategy downstreamclient.ResourceStrategy, upstream *dnsv1alpha1.DNSZone) (bool, error) {
+	md, err := strategy.ObjectMetaFromUpstreamObject(ctx, upstream)
+	if err != nil {
+		return false, err
+	}
+	var shadow dnsv1alpha1.DNSZone
+	if err := r.DownstreamClient.Get(ctx, client.ObjectKey{Namespace: md.Namespace, Name: md.Name}, &shadow); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !isServedBeforeVerification(&shadow) {
+		return true, nil
+	}
+	if shadow.DeletionTimestamp.IsZero() {
+		if err := r.DownstreamClient.Delete(ctx, &shadow, client.Preconditions{UID: &shadow.UID}); client.IgnoreNotFound(err) != nil {
+			return false, err
+		}
+		log.FromContext(ctx).Info("deleted the shadow of a zone served before its domain was verified", "namespace", md.Namespace, "name", md.Name)
+	}
+	return false, nil
+}
+
+// isDomainVerified reports whether ownership of domainName has been proven in
+// namespace. A verified Domain for the name itself counts, and so does one for
+// any parent of it: a namespace holds a single project, and proving ownership
+// of a domain proves ownership of the names beneath it. A name with no verified
+// Domain at or above it is treated as unverified.
+func (r *DNSZoneReplicator) isDomainVerified(ctx context.Context, c client.Client, namespace, domainName string) (bool, error) {
+	var dlist networkingv1alpha.DomainList
+	if err := c.List(ctx, &dlist, client.InNamespace(namespace)); err != nil {
 		return false, err
 	}
 	for _, d := range dlist.Items {
+		if !domainCovers(d.Spec.DomainName, domainName) {
+			continue
+		}
 		if apimeta.IsStatusConditionTrue(d.Status.Conditions, networkingv1alpha.DomainConditionVerified) {
 			return true, nil
 		}
@@ -828,10 +1043,40 @@ func (r *DNSZoneReplicator) isDomainVerified(ctx context.Context, c client.Clien
 	return false, nil
 }
 
+// markPendingDomainVerification records on upstream that the zone is waiting
+// for its Domain to be verified, and reports whether the status changed.
+//
+// It also publishes the nameservers the zone will be served from, without
+// serving it. Pointing the domain at them is one way to prove ownership, and
+// the Domain controller compares against these to verify it. Leaving them
+// empty until the zone is provisioned would deadlock that check.
+func markPendingDomainVerification(upstream *dnsv1alpha1.DNSZone, zoneClass dnsv1alpha1.DNSZoneClass) bool {
+	changed := apimeta.SetStatusCondition(&upstream.Status.Conditions, metav1.Condition{
+		Type:               CondAccepted,
+		Status:             metav1.ConditionFalse,
+		Reason:             ReasonPendingDomainVerification,
+		Message:            "Waiting for domain ownership verification before provisioning DNS",
+		ObservedGeneration: upstream.Generation,
+		LastTransitionTime: metav1.NewTime(time.Now()),
+	})
+	ns := dnsutils.ClassNameservers(zoneClass)
+	if !equality.Semantic.DeepEqual(dnsutils.NormalizeStringSlice(upstream.Status.Nameservers), ns) {
+		upstream.Status.Nameservers = ns
+		changed = true
+	}
+	return changed
+}
+
 // ---- Watches / mapping helpers --------------------------------------------
 
 func (r *DNSZoneReplicator) SetupWithManager(mgr mcmanager.Manager, downstreamCl cluster.Cluster) error {
 	r.mgr = mgr
+	if r.ZoneClaims != nil && r.ZoneClaims.ZoneGone == nil {
+		r.ZoneClaims.ZoneGone = r.zoneGone
+	}
+	if r.ZoneClaims != nil && r.ZoneClaims.ZoneServed == nil {
+		r.ZoneClaims.ZoneServed = r.zoneServed
+	}
 
 	// Register field indexes used by this controller when listing DNSRecordSets
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(),
@@ -885,17 +1130,18 @@ func (r *DNSZoneReplicator) SetupWithManager(mgr mcmanager.Manager, downstreamCl
 			if !ok {
 				return nil
 			}
-			// Find upstream DNSZone(s) in the same namespace as the Domain.
+			// Find upstream DNSZone(s) in the same namespace whose domain this
+			// Domain covers. A zone under a verified parent provisions off that
+			// parent, so the parent's verification has to wake it too.
 			var zones dnsv1alpha1.DNSZoneList
-			if err := cl.GetClient().List(ctx, &zones,
-				client.InNamespace(obj.GetNamespace()),
-				client.MatchingFieldsSelector{Selector: fields.OneTermEqualSelector("spec.domainName", u.Spec.DomainName)},
-			); err != nil {
+			if err := cl.GetClient().List(ctx, &zones, client.InNamespace(obj.GetNamespace())); err != nil {
 				return nil
 			}
-			// TODO: ideally there is only ever one DNSZone with the same spec.domainName in the same namespace.
 			var reqs []mcreconcile.Request
 			for i := range zones.Items {
+				if !domainCovers(u.Spec.DomainName, zones.Items[i].Spec.DomainName) {
+					continue
+				}
 				reqs = append(reqs, mcreconcile.Request{
 					ClusterName: clusterName,
 					Request:     crreconcile.Request{NamespacedName: types.NamespacedName{Namespace: zones.Items[i].Namespace, Name: zones.Items[i].Name}},

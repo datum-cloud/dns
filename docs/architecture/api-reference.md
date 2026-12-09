@@ -13,6 +13,9 @@ group/version **`dns.networking.miloapis.com/v1alpha1`**. Generated CRDs live in
 | [`DNSRecordSet`](#dnsrecordset) | Namespaced | Records of one type, for one or more owner names |
 | [`DNSZoneDiscovery`](#dnszonediscovery) | Namespaced | One-shot snapshot of live records |
 
+Private DNS resources and the rules for private zones are in the
+[Private DNS API contract](private-dns/api-contract.md).
+
 ## DNSZoneClass
 
 Cluster-scoped policy, analogous to a `StorageClass`. Every `DNSZone` references
@@ -44,10 +47,16 @@ spec:
 
 Namespaced. Models a single domain.
 
+`spec.visibility` accepts `Public` or `Private` and defaults to `Public`.
+Visibility is immutable. Create a new zone to change its serving boundary.
+Private zones and their records are excluded from public replication, serving,
+and discovery. This boundary prepares private zone support; it does not provision
+a private resolver or connect a zone to a VPC.
+
 | Field | Type | Description |
 |-------|------|-------------|
 | `spec.domainName` | string | Required FQDN (e.g. `example.com`). Immutable once set. |
-| `spec.dnsZoneClassName` | string | Reference to a `DNSZoneClass`. |
+| `spec.dnsZoneClassName` | string | Reference to a `DNSZoneClass`. Required for public zones. Private zones ignore it and may omit it. |
 | `status.nameservers` | []string | Authoritative nameservers, derived from the class policy. |
 | `status.recordCount` | int | Number of record sets in the zone. |
 | `status.conditions` | []Condition | `Accepted`, `Programmed`. |
@@ -62,6 +71,8 @@ metadata:
 spec:
   domainName: example.com
   dnsZoneClassName: powerdns
+  # Optional. Omitted visibility preserves public DNS behavior.
+  visibility: Public
 ```
 
 ## DNSRecordSet
@@ -108,9 +119,17 @@ spec:
 ### Multi-owner conflict resolution
 
 When several `DNSRecordSet` resources target the same zone, owner name, and
-record type, the agent programs a **single** owner (chosen by oldest creation
-timestamp, then name). The agent marks the others `Programmed=False` with reason
-`NotOwner`, so conflicting records never silently overwrite each other.
+record type, the agent programs a **single** owner, chosen by oldest creation
+timestamp and then by name. Each losing claim gets `Programmed=False` with
+reason `NotOwner` on its own entry in `status.recordSets[]`, so a record set
+that holds other names keeps reporting on those normally.
+
+Claims are compared by owner name as written, while the backend keys its record
+set on the qualified name. Two spellings of one name can therefore each win
+their own contest and then overwrite each other. See
+[Record Ownership](./record-ownership.md) for the full rules, including the
+intended handling of case and the apex, and
+[Conditions and Reasons](./conditions.md) for which reasons clear on their own.
 
 ## DNSZoneDiscovery
 
@@ -138,6 +157,21 @@ claimed by another zone), `NotOwner` (a conflicting record set owns the name),
 and `PDNSError` (the backend rejected the change). See
 [Replication Model](./replication.md#status-synthesis) for how the operator
 synthesizes conditions across clusters.
+
+On a `DNSRecordSet`, `Programmed` aggregates the per-record conditions in
+`status.recordSets[]`, and distinguishes a record set that is still converging
+from one that cannot proceed:
+
+| Aggregate `Programmed` | Meaning |
+|------------------------|---------|
+| `True` / `Programmed` | Every record is realized in the backend. |
+| `False` / `Pending` | One or more records have not been programmed yet; no record has reported a cause. |
+| `False` / *a per-record reason* | At least one record cannot be programmed until something changes. The reason is that record's own reason and the message names the record and the cause. |
+
+When several records are blocked for different reasons, the aggregate reports
+the reason of the first blocked record in record-name order and lists every
+blocked record in its message. A caller can therefore treat any reason other
+than `Pending` as needing attention, without reading `status.recordSets[]`.
 
 > [!NOTE]
 >

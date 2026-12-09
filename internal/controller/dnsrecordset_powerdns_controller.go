@@ -24,10 +24,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	operatorconfig "go.miloapis.com/dns-operator/internal/config"
-	"go.miloapis.com/dns-operator/internal/dns"
-	pdnsclient "go.miloapis.com/dns-operator/internal/dns/pdns"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	operatorconfig "go.miloapis.com/dns/internal/config"
+	"go.miloapis.com/dns/internal/dns"
+	"go.miloapis.com/dns/internal/dns/ownername"
+	pdnsclient "go.miloapis.com/dns/internal/dns/pdns"
 )
 
 // conflictRequeueInterval is how long to wait before re-attempting a record
@@ -71,24 +72,27 @@ func (r *DNSRecordSetPowerDNSReconciler) Reconcile(
 		"recordType", req.RecordSetType,
 		"recordName", req.RecordSetName,
 	)
-	logger.Info("powerdns reconcile start")
+	logger.V(1).Info("powerdns reconcile start")
 
 	if req.RecordSetType == "" || req.RecordSetName == "" {
-		logger.Info("request missing type or name; skipping")
+		logger.V(1).Info("request missing type or name; skipping")
 		return reconcile.Result{}, nil
 	}
 
 	var zone dnsv1alpha1.DNSZone
 	if err := r.Get(ctx, req.NamespacedName, &zone); err != nil {
 		if apierrors.IsNotFound(err) {
-			logger.Info("zone not found; skipping")
+			logger.V(1).Info("zone not found; skipping")
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
 	}
 
+	if zone.Spec.Visibility == dnsv1alpha1.DNSZoneVisibilityPrivate {
+		return reconcile.Result{}, nil
+	}
 	if !zone.DeletionTimestamp.IsZero() {
-		logger.Info("zone deleting; skipping")
+		logger.V(1).Info("zone deleting; skipping")
 		return reconcile.Result{}, nil
 	}
 
@@ -101,7 +105,7 @@ func (r *DNSRecordSetPowerDNSReconciler) Reconcile(
 		return reconcile.Result{}, err
 	}
 	if zc.Spec.ControllerName != ControllerNamePowerDNS {
-		logger.Info("zone controller not powerdns; skipping")
+		logger.V(1).Info("zone controller not powerdns; skipping")
 		return reconcile.Result{}, nil
 	}
 
@@ -151,7 +155,7 @@ func (r *DNSRecordSetPowerDNSReconciler) Reconcile(
 		// to a single PowerDNS RRset, so rewriting an owner name enqueues both
 		// the old and the new spelling; the request holding the retired
 		// spelling must not delete what the live one just wrote.
-		rrsetName := pdnsclient.QualifyOwner(req.RecordSetName, zone.Spec.DomainName)
+		rrsetName := ownername.Qualify(req.RecordSetName, zone.Spec.DomainName)
 		if aliasedOwnerExists(&rsList, req.RecordSetType, zone.Spec.DomainName, rrsetName, req.RecordSetName) {
 			logger.Info("owner name aliases a live RRset; skipping delete", "rrsetName", rrsetName)
 		} else {
@@ -182,7 +186,7 @@ func (r *DNSRecordSetPowerDNSReconciler) Reconcile(
 		return reconcile.Result{}, pdnsErr
 	}
 
-	logger.Info("powerdns reconcile complete")
+	logger.V(1).Info("powerdns reconcile complete")
 	return reconcile.Result{}, nil
 }
 
@@ -208,7 +212,7 @@ func aliasedOwnerExists(
 			if rec.Name == "" || rec.Name == excludeOwnerName {
 				continue
 			}
-			if pdnsclient.QualifyOwner(rec.Name, zoneDomain) == rrsetName {
+			if ownername.Qualify(rec.Name, zoneDomain) == rrsetName {
 				return true
 			}
 		}
@@ -368,25 +372,16 @@ func refreshProgrammedCondition(rs *dnsv1alpha1.DNSRecordSet) {
 		ObservedGeneration: rs.Generation,
 	}
 
-	reason := ReasonProgrammed
-	message := "All records programmed"
-	allTrue := true
-
-	for name := range names {
-		status := getRecordStatus(rs, name)
-		recordCond := apimeta.FindStatusCondition(status.Conditions, CondProgrammed)
-		if recordCond == nil || recordCond.Status != metav1.ConditionTrue {
-			allTrue = false
-			reason = ReasonPending
-			message = "One or more records not yet programmed"
-			break
-		}
+	statuses := make([]dnsv1alpha1.RecordSetStatus, 0, names.Len())
+	for _, name := range names.List() {
+		statuses = append(statuses, getRecordStatus(rs, name))
 	}
 
-	if allTrue {
+	allProgrammed, reason, message := aggregateProgrammedStatus(statuses)
+	if allProgrammed {
 		newCond.Status = metav1.ConditionTrue
 		newCond.Reason = ReasonProgrammed
-		newCond.Message = message
+		newCond.Message = "All records programmed"
 	} else {
 		newCond.Status = metav1.ConditionFalse
 		newCond.Reason = reason

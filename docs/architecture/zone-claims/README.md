@@ -59,9 +59,12 @@ Tenants see the outcome only as conditions on their `DNSZone`.
 
 A `ZoneClaimSet` is a namespaced custom resource in the accounting namespace of
 the authoritative cluster. Its name is the zone's **registered domain**, the
-public suffix plus one label (`publicsuffix.EffectiveTLDPlusOne`), lowercased,
-without a trailing dot. Every name in a subtree shares its registered domain,
-so every claim that could conflict with another lives in the same object.
+public suffix plus one label, lowercased, without a trailing dot. Only the
+ICANN section of the public suffix list counts. Private-section suffixes, such
+as `github.io`, are registered by their owners, so a zone under one belongs to
+the set for the suffix itself. Every name in a subtree shares its registered
+domain, so every claim that could conflict with another lives in the same
+object.
 
 The resource is in `dns.networking.miloapis.com/v1alpha1`, but it's installed
 only in the authoritative cluster and isn't part of the tenant API.
@@ -121,15 +124,15 @@ Entry fields:
 | Field | Meaning |
 |-------|---------|
 | `name` | The zone name the entry claims, with its subtree. |
-| `project` | The project that owns the entry, and its organization from the `Project`'s `spec.ownerRef`. |
-| `zone` | The zone bound to the entry. Empty while `Reserved`. |
+| `project` | The project that owns the entry, and its organization from the `Project`'s `spec.ownerRef`. Empty only on an `operatorSeeded` entry. |
+| `zone` | The zone bound to the entry. Always set while `Active`, never while `Reserved`, and empty on a `Contested` entry that lost its zone while `Reserved`. `zone.uid` is empty on an entry imported from accounting ConfigMaps until its zone binds it. |
 | `grants` | Names in the subtree this entry grants to other projects. |
 | `grantedBy` | Set when the entry is `Active` only because of an ancestor's grant. |
 | `state` | `Active`, `Reserved`, or `Contested`. Derived by [evaluation](#evaluating-a-claim-set). |
-| `reason`, `blockedBy` | Why a `Contested` entry is blocked, and the name of the entry blocking it. |
+| `reason`, `blockedBy` | Why a `Contested` entry is blocked, and, when another project's entry blocks it, that entry's name. |
 | `reservedUntil` | When a `Reserved` entry expires. |
-| `preexistingOverlap` | Set on entries imported from ConfigMaps that already overlapped another project's entry. Kept for as long as the entry exists, including while it's `Reserved`. See [Turning on claim sets](#turning-on-claim-sets). |
-| `operatorSeeded` | An entry no zone can bind, used to keep a name out of reach. |
+| `preexistingOverlap` | Set on imported entries that already served and overlapped another project's serving entry at import. Kept for as long as the entry exists, including while it's `Reserved`. See [Turning on claim sets](#turning-on-claim-sets). |
+| `operatorSeeded` | An entry no zone can bind, used to keep a name out of reach. Always `Reserved`. |
 | `release` | A request from support to release the entry. Consumed by [normalization](#evaluating-a-claim-set). |
 | `lastRelease` | Who released the entry, why, and when. Kept for audit. |
 | `handedOverTo` | Set on a grantor's entry once its handover is applied. See [Grants](#grants). |
@@ -137,7 +140,10 @@ Entry fields:
 
 A set holds at most `zoneClaims.maxEntries` entries. A zone that would exceed
 the cap isn't recorded; it reports `Accepted=False` with reason `ClaimSetFull`
-and retries on a timer.
+and retries on a timer. A registered domain with more accounting records and
+platform-declared zones than the cap can't be imported, and its zones report
+`ClaimSetFull` the same way.
+See [Turning on claim sets](#turning-on-claim-sets).
 
 ### Why one object per registered domain
 
@@ -171,17 +177,20 @@ order and keep a list of blockers:
 
 1. An entry with `handedOverTo` is `Contested` with reason `HandedOver`, and
    doesn't join the blockers.
-2. For each other entry `e`:
+2. An `operatorSeeded` entry is `Reserved`, joins the blockers, and skips the
+   rest of these steps.
+3. For each other entry `e`:
    1. If an earlier `Active` entry from the same project has the same name,
       `e` is `Contested` with reason `DuplicateZoneInProject`.
    2. Otherwise, find the earliest blocker `b` that overlaps `e`, belongs to a
       different project, and doesn't permit `e` through a grant. If both have
-      `preexistingOverlap`, they don't block each other.
+      `preexistingOverlap`, they don't block each other, and the search moves
+      on to the next blocker.
    3. If there's a `b`, `e` is `Contested`, with `blockedBy: b.name` and reason
       `ClaimedByAnotherProject`, `ParentClaimedByAnotherProject`, or
       `ChildClaimedByAnotherProject`.
    4. Otherwise, `e` is `Active`, or `Reserved` if it has no zone, and joins the
-      blockers. `operatorSeeded` entries always join the blockers.
+      blockers.
 
 A grant on blocker `b` permits `e` when `e.project` is the grantee and `e.name`
 equals or is under the granted name.
@@ -207,34 +216,64 @@ Consequences:
 </p>
 
 With `zoneClaims.enabled` on, the replicator's `DNSZone` reconcile admits a zone
-in `ensureZoneClaim`:
+in `admitZoneClaim`, before it writes the zone's exact-name accounting
+ConfigMap, so a refused zone never takes the ConfigMap from the project that
+holds the name:
 
 1. Compute the registered domain. If there's none, refuse with `InvalidDomain`.
 2. Get the claim set with the uncached reader. If it doesn't exist, build it
    from any accounting ConfigMaps for that registered domain (see
    [Turning on claim sets](#turning-on-claim-sets)) and create it.
-3. Find the zone's entry by zone UID. If there isn't one, bind the zone to this
-   project's `Reserved` entry for the same name, if there is one. Otherwise,
-   append a new entry.
+3. Find the zone's entry by zone UID, or by cluster, namespace, and name on an
+   imported entry with no UID yet, and record the UID. If there isn't one,
+   bind the zone to this project's `Reserved` entry for the same name, if
+   there is one. Otherwise, append a new entry.
 4. Copy the zone's `spec.grants` to its entry, skipping a self-grant on an
    entry with `handedOverTo`.
 5. Run `normalize` and `evaluate`, and update the set with the resourceVersion
-   you read. On a conflict, go back to step 2.
+   you read. On a conflict, go back to step 2. If the entry that blocks this
+   zone is bound to a zone that no longer exists and whose shadow zone is gone
+   too, release that entry as on zone deletion and evaluate again: an `Active`
+   entry becomes `Reserved` when `reservationPeriod` is positive, and is
+   dropped otherwise, and this zone binds it if it's the same project's zone
+   for the same name. An entry whose zone is gone but
+   whose shadow remains, such as a zone deleted with its finalizer removed, is
+   kept, so no other project serves an overlapping name beside the orphaned
+   shadow.
 6. Act on the entry's state:
-   - `Active`: continue to `ensureDomain`, `ensureDomainRef`, and the
-     verification gate if it's enabled. Before `ensureDownstreamZone`, check
-     that no other shadow zone for the same `spec.domainName` exists in the
-     authoritative cluster. If one does, report `Accepted=False` with reason
-     `PendingPreviousZoneRemoval` and wait for its deletion event.
-   - `Contested`: delete the shadow zone if one exists, set `Accepted=False`
-     and `Programmed=False`, and stop.
+   - `Active`: check every other entry in the set that isn't `Active`,
+     belongs to another project, is bound to a zone, and has the same name, a
+     parent, or a child. If any of those zones still has a shadow zone, read
+     with the uncached reader, a zone whose own shadow zone its provider has
+     already marked `Programmed` keeps it: the other zone lost its claim and
+     withdraws its own shadow. Any other zone reports `Accepted=False` with
+     reason `PendingPreviousZoneRemoval`, deletes its shadow zone if it has
+     one, and retries every 10 seconds. When the other zone's
+     project isn't known to the manager, its shadow is looked up in the
+     authoritative cluster by the owner metadata on the mapped namespaces, so
+     a deleted project's entry doesn't hold the name back. Otherwise, continue
+     to `ensureDomain`, `ensureDomainRef`, the verification gate if it's
+     enabled, and `ensureDownstreamZone`.
+   - `Contested`: set `Accepted=False` and `Programmed=False`, and delete the
+     shadow zone if one exists. Once the uncached reader confirms the shadow
+     is gone, delete the zone's own exact-name accounting ConfigMap, if the
+     zone owns it, so the zone now `Active` for the name can take it. Stop.
+
+After `ensureDownstreamZone` creates or updates the shadow, the reconcile runs
+admission again. If the entry is no longer `Active`, or the shadow wasn't
+`Programmed` before this reconcile and an overlapping zone of another project
+now has a shadow, it deletes the shadow and reports the refusal or the wait. A zone that loses its claim
+withdraws its shadow on its own next reconcile. Admission and the shadow write
+aren't atomic, so this narrows the window in which two projects serve
+overlapping names to the time between the shadow write and the second check.
 
 The backend identifies a zone only by name: `EnsureZone` does nothing if the
 name exists, and deleting a shadow deletes the backend zone by name. The
 shadow check in step 6 keeps a name from changing hands while the old shadow
 still exists. Without it, after a handover or a release, the new zone's shadow
 could adopt the old backend zone, or lose it when the old shadow is deleted.
-The check uses a field index on shadow zones by `spec.domainName`.
+The check reads each overlapping zone's shadow by name; it doesn't use an
+index.
 
 On zone deletion:
 
@@ -249,9 +288,12 @@ requeues each set at its earliest `reservedUntil` to expire reservations.
 
 A `Contested` entry has no shadow zone. When a zone that was serving becomes
 `Contested`, after a handover or a release, its shadow is deleted. Its records
-stay upstream, so its project can still export them. The record set replicator
-mirrors record sets only for a zone that's `Accepted=True`, so a contested
-project's records never reach the backend zone that another project serves.
+stay upstream, so its project can still export them. The zone is refused
+before its shadow is deleted, and the record set replicator doesn't mirror the
+record sets of a refused zone into the authoritative cluster; it retries them
+every minute. The downstream record set controller also programs a record set
+only through its own project's shadow zone, so a contested project's records
+never reach the backend zone that another project serves.
 
 ## The verification gate
 
@@ -265,14 +307,32 @@ project's records never reach the backend zone that another project serves.
   immediately, and its shadow zone is annotated
   `dns.networking.miloapis.com/served-before-verification: "true"`.
 
+The annotation is set only when the shadow is created with the gate off, and
+patches with the gate off keep it. A shadow created with the gate on never
+gains it. With the gate on, the shadow is patched only once the zone's domain
+is verified, and that patch clears the annotation, so a verified zone is
+treated like one created with the gate on if its domain later lapses.
+
 With the gate on, an unverified zone whose shadow carries the annotation loses
-its shadow, so turning the gate back on stops the zones that were served while
-it was off. A shadow without the annotation is left alone, which keeps zones
-that were served before the gate existed serving.
+its shadow and reports `PendingDomainVerification` on `Accepted`, and on
+`Programmed` if that was `True`. This also happens when admission doesn't
+admit the zone, such as while it waits for another project's zone to stop
+serving. Turning the gate back on therefore stops the zones that were served
+while it was off. A shadow without the annotation is left alone, which keeps
+zones that were served before the gate existed serving.
+
+While a shadow that carries the annotation is terminating, the record set
+replicator doesn't mirror record sets into it, even with `zoneClaims.enabled`
+off, so the shadow's finalizer can finish and the backend zone stops serving.
+Rolling back to the defaults, with the gate on and claim sets off, therefore
+still stops every unverified zone served while the gate was off.
 
 The operator refuses to start with `requireDomainVerification: false` while
-`zoneClaims.enabled` is `false`. Serving before verification is safe only while
-claim sets refuse zones that overlap another project's.
+`zoneClaims.enabled` is `false` or `zoneClaims.reservationPeriod` is `0`.
+Serving before verification is safe only while claim sets refuse zones that
+overlap another project's, and while a deleted zone's name stays reserved, so
+another project can't take it over in the moment between delete and
+re-create.
 
 The replicator creates the `Domain` and publishes `status.domainRef` in both
 modes, so network-services-operator can find the zone.
@@ -308,8 +368,8 @@ Other `Accepted=False` reasons from admission:
 | Reason | Meaning |
 |--------|---------|
 | `InvalidDomain` | The zone's name is a public suffix and has no registered domain. |
-| `ClaimSetFull` | The registered domain's claim set is at `zoneClaims.maxEntries`. |
-| `PendingPreviousZoneRemoval` | The zone's entry is `Active`, and the previous zone's shadow for the name is still being removed. |
+| `ClaimSetFull` | The registered domain's claim set is at `zoneClaims.maxEntries`, or the domain has more accounting records and platform-declared zones than `zoneClaims.maxEntries` and can't be imported. Raise `maxEntries`, up to 1024. |
+| `PendingPreviousZoneRemoval` | The zone's entry is `Active` and its provider hasn't programmed its shadow zone yet, and an overlapping zone of another project that lost its claim still has a shadow zone. |
 | `PendingDomainVerification` | The gate is on and no covering `Domain` is `Verified`. |
 
 ## Grants
@@ -392,24 +452,60 @@ With `zoneClaims.enabled` off, the replicator admits zones by exact name:
 name in the accounting namespace, with `owner: <cluster>/<namespace>/<zone>`.
 
 With the setting on, the replicator builds claim sets from those ConfigMaps
-lazily. When `ensureZoneClaim` finds no claim set for a registered domain, it
+lazily. When `admitZoneClaim` finds no claim set for a registered domain, it
 lists the accounting ConfigMaps whose names are that domain or under it and
 builds the set from them:
 
-- Entries are ordered by ConfigMap `creationTimestamp`, then by name.
 - An `owner` that parses as `<cluster>/<namespace>/<zone>` becomes an entry for
   that zone, after the same cluster-name normalization `sameZoneOwner` applies.
-  The project and organization are looked up from the cluster.
-- An `owner` that doesn't parse is an operator-seeded claim and becomes an
-  `operatorSeeded` entry.
-- Imported entries from different projects that overlap are all marked
+  The cluster name stands in for the project until projects are looked up from
+  the cluster.
+- An `owner` that doesn't parse as `<cluster>/<namespace>/<zone>` is an
+  operator's reservation and imports as an `operatorSeeded` entry.
+- An entry is **serving** if the authoritative cluster has a public shadow of
+  the entry's own zone for its name. A shadow is attributed to its upstream zone
+  through the cluster and namespace annotations on the namespace it was mapped
+  into, or the labels of the same names on a namespace mapped before they moved
+  to annotations. An operator-seeded entry is a reservation already in force, so
+  it counts as serving too. A ConfigMap alone doesn't mean serving: the
+  replicator writes it before the verification gate, so every pending,
+  unverified zone has one.
+- A public zone declared directly in the authoritative cluster, in a namespace
+  no upstream maps to, imports as an `operatorSeeded` entry for its name unless
+  one is already seeded, including in a registered domain with no ConfigMaps. It
+  never lends its serving status to a project's ConfigMap for the same name, so
+  that project's zone imports `Contested`. Remove the entry by hand if the
+  platform zone is later deleted.
+- Serving entries come first, then the rest. Each group is ordered by ConfigMap
+  `creationTimestamp`, then by name. A pending zone therefore never takes a
+  place ahead of a zone that serves, or ahead of an operator's reservation.
+- Imported entries have no `zone.uid`. Each zone binds its entry by cluster,
+  namespace, and name, and records its UID the first time it does.
+- Serving entries from different projects that overlap are all marked
   `preexistingOverlap`, so a parent and a child that both serve before claim
-  sets are turned on keep serving. A metric counts these entries for review. An
-  entry keeps `preexistingOverlap` for as long as it exists, including while
-  it's `Reserved`, so deleting one of the zones never stops the other.
+  sets are turned on keep serving. An operator-seeded entry counts as its own
+  project here, so a zone that already serves under a seeded name keeps
+  serving, while every new claim under it stays blocked. An entry that isn't
+  serving is never marked, so a pending zone under another project's zone
+  imports `Contested`. An entry keeps `preexistingOverlap` for as long as it
+  exists, including while it's `Reserved`, so deleting one of the zones never
+  stops the other.
+- The gauge `dns_operator_zone_claim_preexisting_overlap_entries`, labeled by
+  `claim_set`, counts the marked entries for review. It's refreshed each time
+  the replicator admits or releases a zone in the set.
+- A registered domain with more entries to import than
+  `zoneClaims.maxEntries` isn't imported at all. Truncating would drop some
+  zones, and a dropped zone that comes back as a new arrival is evaluated
+  against the imported entries and can lose its place. Instead, no set is
+  created, and every zone in the registered domain reports `Accepted=False`
+  with reason `ClaimSetFull` and retries every minute. That refusal leaves the
+  shadow zone and its record sets in place, so zones that served keep serving.
+  Raise `maxEntries`, up to the schema's 1024, to import the set. A registered
+  domain with more than 1024 entries to import can't be imported.
 
 While the setting is on, the replicator keeps writing the exact-name ConfigMap
-for each admitted zone and deletes it with the zone. Turning the setting off
+for each admitted zone, and deletes it with the zone or once the zone loses
+its claim and its shadow is gone. Turning the setting off
 returns to exact-name admission, with a ConfigMap for every zone admitted in the
 meantime. A zone that claim sets refused because it's under or over another
 project's zone is admitted by exact name again, and with the verification gate
@@ -438,6 +534,19 @@ With the gate off, the DNS operator reads only `Domain.status.nameservers`,
 which it mirrors into `status.domainRef` for display. It never reads a `Domain`
 condition, so neither operator waits on the other.
 
+network-services-operator's `domainDelegation.enabled` setting verifies a
+`Domain` by a served, delegated zone. It depends on the gate being off, so the
+two settings change in a fixed order:
+
+- Turn `domainDelegation.enabled` on only after `requireDomainVerification` is
+  `false`.
+- Turn `domainDelegation.enabled` off before `requireDomainVerification` goes
+  back to `true`.
+
+With delegation verification on and the gate on, a zone waits for its `Domain`
+to be verified, and the `Domain` waits for the zone to be served. A customer
+who delegates without publishing the TXT record waits forever.
+
 ## Configuration
 
 Fields on the `DNSOperator` server config. Every default keeps the behavior from
@@ -448,9 +557,9 @@ setting.
 |-------|---------|-------------|
 | `controllers.dnsZoneReplicator.zoneClaims.enabled` | `false` | Admit zones through claim sets. Off: admit by exact name with accounting ConfigMaps. |
 | `controllers.dnsZoneReplicator.zoneClaims.reservationPeriod` | `0` | How long a deleted zone's name stays reserved for its project. `0` turns reservations off. |
-| `controllers.dnsZoneReplicator.zoneClaims.maxEntries` | `256` | The most entries one claim set holds. |
+| `controllers.dnsZoneReplicator.zoneClaims.maxEntries` | `256` | The most entries one claim set holds, from 1 to 1024. The `ZoneClaimSet` schema holds at most 1024, and the operator refuses to start with a larger value. |
 | `controllers.dnsZoneReplicator.grants.enabled` | `false` | Honor grants and handovers in `spec.grants`. |
-| `controllers.dnsZoneReplicator.requireDomainVerification` | `true` | Wait for a verified `Domain` before serving an `Active` zone. The operator refuses to start with `false` while `zoneClaims.enabled` is `false`. |
+| `controllers.dnsZoneReplicator.requireDomainVerification` | `true` | Wait for a verified `Domain` before serving an `Active` zone. The operator refuses to start with `false` while `zoneClaims.enabled` is `false` or `zoneClaims.reservationPeriod` is `0`. |
 
 An environment turns the settings on in this order:
 
@@ -458,6 +567,7 @@ An environment turns the settings on in this order:
 2. `zoneClaims.reservationPeriod` and `grants.enabled`.
 3. `requireDomainVerification: false`, following
    [Turning off the verification gate](#turning-off-the-verification-gate).
+4. network-services-operator's `domainDelegation.enabled`.
 
 ## Turning off the verification gate
 
@@ -468,9 +578,16 @@ An environment turns the settings on in this order:
 3. Review first the zones whose domain is already delegated to the platform.
    They answer for that domain as soon as the gate goes off, and whoever owns
    the zone is verified by delegation.
-4. Set `requireDomainVerification: false`.
+4. List every `Verified` `Domain` whose name, or a name above or below it, is
+   held by another project's entry. Each one is a name its owner verified and
+   another project serves once the gate goes off. Support releases it first,
+   because with the gate off the owner can't take it back alone. See
+   [Limitations](#limitations).
+5. Set `requireDomainVerification: false`.
+6. Turn on network-services-operator's `domainDelegation.enabled`.
 
-To roll back, set it to `true`. Zones served while the gate was off and still
+To roll back, turn off `domainDelegation.enabled` first, then set
+`requireDomainVerification` to `true`. Zones served while the gate was off and still
 unverified stop serving. Claim sets are valid in both modes. To turn claim sets
 off as well, turn the gate back on first.
 
@@ -496,6 +613,7 @@ authoritative server answers, not only what a condition says.
 |------|--------------|
 | Gate on refuses | With `requireDomainVerification: true`, an unverified zone isn't answered. |
 | Gate needs claims | The operator refuses to start with `requireDomainVerification: false` and `zoneClaims.enabled: false`. |
+| Gate needs reservations | The operator refuses to start with `requireDomainVerification: false` and `zoneClaims.reservationPeriod: 0`. |
 | Gate back on | A zone served with the gate off, still unverified, stops answering when the gate is turned back on. A zone with no annotation keeps answering. |
 | Gate off serves | With the gate off, a new zone's SOA is answered before its `Domain` is verified. |
 | Same name, second project | The second zone is `Contested`. Queries are answered from the first project's records only. |
@@ -519,8 +637,11 @@ The verification cases across both operators are described in
 |------------|--------|
 | A dangling delegation: a domain delegated to the platform with no zone goes to whoever creates the zone first. | Reservations cover the case where a zone existed. network-services-operator flags a zone whose domain was delegated before it existed. |
 | A squatter's claim blocks the rightful owner. | Support releases it. There's no self-service contest. |
+| With the gate off, a squatter's zone serves the owner's name, even after the owner verifies the domain. | Support deletes the squatter's zone and `Domain`. A `Verified` condition never expires and can be gained by squatting, so it can't safely override the claim order. |
+| With the gate off, a project whose zone serves a domain delegated to the platform verifies that domain, whether or not it owns it. | Every zone shares the same nameservers, so a delegation doesn't name a project. Keep the gate on where names are delegated before their zone exists. |
 | A reservation lasts a fixed period. | It doesn't follow whether the domain is still delegated to the platform. |
 | A public suffix list update can move a registered domain boundary, so new zones look up a different set. | The list changes only with a dependency update. Check the diff of suffixes against existing claim sets before you upgrade. |
 | A busy registered domain causes update conflicts. | Conflicts retry. Sets are small and writes happen only on zone changes. |
+| A registered domain with more than 1024 accounting ConfigMaps and platform-declared zones can't be imported. | Its zones report `ClaimSetFull` and keep serving as they did, but no zone in it is admitted through claim sets. |
 
 [nso-design]: https://github.com/datum-cloud/network-services-operator/blob/main/docs/architecture/domain-verification-by-delegation.md

@@ -10,8 +10,8 @@ import (
 	"sort"
 	"time"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/internaldns/model"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/internaldns/model"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,12 +30,24 @@ type PlannerConfig struct {
 	NodeBackends    []model.Backend
 	ClusterBackends []model.Backend
 	Members         []model.Member
+	MemberPatterns  []model.MemberPattern `json:"memberPatterns,omitempty"`
 	// ClusterPrefix gives the shard's region its own regional resolver pool.
 	// Empty shares the control plane's clusterPrefix.
 	ClusterPrefix string `json:"clusterPrefix,omitempty"`
 	// Hard safety budgets; production values require capacity qualification.
 	MaxBindings      int `json:"maxBindings,omitempty"`
 	MaxSnapshotBytes int `json:"maxSnapshotBytes,omitempty"`
+}
+
+func (c PlannerConfig) budgets() (maxBindings, maxBytes int) {
+	maxBindings, maxBytes = c.MaxBindings, c.MaxSnapshotBytes
+	if maxBindings <= 0 {
+		maxBindings = 256
+	}
+	if maxBytes <= 0 {
+		maxBytes = 512 * 1024
+	}
+	return maxBindings, maxBytes
 }
 
 type shardState struct {
@@ -61,12 +73,26 @@ type Planner struct {
 
 	// Outboxes are immutable and named by revision, so the prior snapshot's
 	// bytes are reused until the active outbox changes.
-	priorOutbox  string
-	priorPayload []byte
+	priorOutbox        string
+	priorPayload       []byte
+	priorEnvelopeBytes int
+
+	measuredAt time.Time
 }
 
 func (p *Planner) ownerKey() client.ObjectKey {
 	return client.ObjectKey{Namespace: p.Config.Namespace, Name: "dns-shard-owner-" + model.OpaqueToken(p.Config.Region+"/"+p.Config.Shard)}
+}
+
+// capacity returns the recorder of the shard's gauges for a pass at now. A
+// process that has not measured the shard for a lease removes them first, even
+// while it holds the lease: its last values may no longer hold.
+func (p *Planner) capacity(now time.Time, lease time.Duration) shardCapacity {
+	capacity := shardCapacity{region: p.Config.Region, shard: p.Config.Shard, now: now, measuredAt: &p.measuredAt}
+	if now.Sub(p.measuredAt) >= lease {
+		capacity.forget()
+	}
+	return capacity
 }
 
 // Release ends the shard lease this planner holds, so the next process plans
@@ -116,6 +142,7 @@ func (p *Planner) Step(ctx context.Context) error {
 		lease = 30 * time.Second
 	}
 	key := p.ownerKey()
+	capacity := p.capacity(now, lease)
 	var owner corev1.ConfigMap
 	if err := p.Client.Get(ctx, key, &owner); apierrors.IsNotFound(err) {
 		state := shardState{Holder: c.Identity, Epoch: model.NextWriterEpoch(0, now), NextRevision: 1, LeaseUntil: now.Add(lease)}
@@ -134,6 +161,7 @@ func (p *Planner) Step(ctx context.Context) error {
 	}
 	if state.Holder != c.Identity {
 		if state.LeaseUntil.After(now) {
+			capacity.forget()
 			return nil
 		}
 		state.Holder = c.Identity
@@ -166,7 +194,7 @@ func (p *Planner) Step(ctx context.Context) error {
 			byZone[string(uid)] = owner
 		}
 	}
-	snapshot := model.ServingSnapshot{Region: c.Region, Shard: c.Shard, ConfigurationEpoch: state.Epoch, ConfigurationRevision: state.NextRevision, GeneratedAt: now, Members: append([]model.Member(nil), c.Members...)}
+	snapshot := model.ServingSnapshot{Region: c.Region, Shard: c.Shard, ConfigurationEpoch: state.Epoch, ConfigurationRevision: state.NextRevision, GeneratedAt: now, Members: append([]model.Member(nil), c.Members...), MemberPatterns: append([]model.MemberPattern(nil), c.MemberPatterns...)}
 	var prior model.ServingSnapshot
 	if state.ActiveOutbox != "" {
 		var err error
@@ -254,18 +282,16 @@ func (p *Planner) Step(ctx context.Context) error {
 	}
 	sort.Slice(snapshot.Bindings, func(i, j int) bool { return snapshot.Bindings[i].BindingUID < snapshot.Bindings[j].BindingUID })
 	sort.Slice(snapshot.Members, func(i, j int) bool { return snapshot.Members[i].MemberID < snapshot.Members[j].MemberID })
-	maxBindings := c.MaxBindings
-	if maxBindings <= 0 {
-		maxBindings = 256
-	}
-	maxBytes := c.MaxSnapshotBytes
-	if maxBytes <= 0 {
-		maxBytes = 512 * 1024
-	}
-	var rejected map[string]bool
+	maxBindings, maxBytes := c.budgets()
+	capacity.budgets(maxBindings, maxBytes)
+	var rejected map[string]string
 	var fitErr error
 	snapshot, rejected, fitErr = fitSnapshot(snapshot, prior, maxBindings, maxBytes)
+	capacity.fitted(rejected, publishRefusals(fitErr))
 	if fitErr != nil {
+		if err := p.reportCapacity(ctx, bindings.Items, rejected, now); err != nil {
+			log.FromContext(ctx).Error(err, "report shard capacity")
+		}
 		return fitErr
 	}
 	dependsOn, err := publicationDependencies(&snapshot, activations)
@@ -287,6 +313,7 @@ func (p *Planner) Step(ctx context.Context) error {
 	b, _ := json.Marshal(comparison)
 	hash := model.Hash(b)
 	if state.ContentHash == hash {
+		capacity.encoded(p.priorEnvelopeBytes, len(snapshot.Bindings))
 		if state.LeaseUntil.Sub(now) > lease/2 {
 			report()
 			return nil
@@ -310,7 +337,9 @@ func (p *Planner) Step(ctx context.Context) error {
 		return err
 	}
 	payload, _ := json.Marshal(env)
+	capacity.encoded(len(payload), len(snapshot.Bindings))
 	if len(payload) > maxBytes {
+		capacity.refusedPublish(refusedMaxSnapshotBytes)
 		return fmt.Errorf("shard serving envelope exceeds configured transport budget: %d > %d", len(payload), maxBytes)
 	}
 	// Reserve the revision before writing immutable artifacts. A crash after
@@ -421,7 +450,7 @@ func (p *Planner) loadPrior(ctx context.Context, name string) (model.ServingSnap
 		if err := json.Unmarshal(out.Spec.Payload, &e); err != nil {
 			return prior, err
 		}
-		p.priorOutbox, p.priorPayload = name, e.Payload
+		p.priorOutbox, p.priorPayload, p.priorEnvelopeBytes = name, e.Payload, len(out.Spec.Payload)
 	}
 	err := json.Unmarshal(p.priorPayload, &prior)
 	return prior, err

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27 AS build
 ARG TARGETOS=linux
 ARG TARGETARCH
 WORKDIR /src
@@ -21,7 +21,7 @@ COPY --from=build /out/internal-dns /internal-dns
 USER 65532:65532
 ENTRYPOINT ["/internal-dns"]
 
-FROM powerdns/dnsdist-20:2.0.10@sha256:24ac720af997aff6b98cb5b50d748754f815428e07b5368dfb0eccd5aa8d07e8 AS serving
+FROM powerdns/dnsdist-20:2.0.12@sha256:f77615179b015637b8736d550343c99235c01539ac60dcfa4a6e02f4ffc46d05 AS serving
 USER 0:0
 RUN apt-get update && apt-get install --no-install-recommends -y \
     pdns-recursor iproute2 procps netcat-openbsd ca-certificates bash && \

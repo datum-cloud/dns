@@ -9,8 +9,8 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/dns/ownername"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/dns/ownername"
 )
 
 // Condition types and reasons the operator publishes. They are duplicated here
@@ -36,16 +36,19 @@ const (
 // neither the CLI plugin nor the dns-mcp server pulls in the controller's
 // dependency tree just to spell a reason string.
 const (
-	ReasonAccepted                  = "Accepted"
-	ReasonPending                   = "Pending"
-	ReasonInvalidDNSRecordSet       = "InvalidDNSRecordSet"
-	ReasonProgrammed                = "Programmed"
-	ReasonDiscovered                = "Discovered"
-	ReasonDNSZoneInUse              = "DNSZoneInUse"
-	ReasonNotOwner                  = "NotOwner"
-	ReasonPDNSError                 = "PDNSError"
-	ReasonConflict                  = "Conflict"
-	ReasonPendingDomainVerification = "PendingDomainVerification"
+	ReasonAccepted                   = "Accepted"
+	ReasonPending                    = "Pending"
+	ReasonInvalidDNSRecordSet        = "InvalidDNSRecordSet"
+	ReasonProgrammed                 = "Programmed"
+	ReasonDiscovered                 = "Discovered"
+	ReasonDNSZoneInUse               = "DNSZoneInUse"
+	ReasonNotOwner                   = "NotOwner"
+	ReasonPDNSError                  = "PDNSError"
+	ReasonConflict                   = "Conflict"
+	ReasonPendingDomainVerification  = "PendingDomainVerification"
+	ReasonInvalidDomain              = "InvalidDomain"
+	ReasonClaimSetFull               = "ClaimSetFull"
+	ReasonPendingPreviousZoneRemoval = "PendingPreviousZoneRemoval"
 )
 
 const (

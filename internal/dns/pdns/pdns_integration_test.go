@@ -24,9 +24,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	dnserrors "go.miloapis.com/dns-operator/internal/dns/errors"
-	"go.miloapis.com/dns-operator/internal/dns/ownername"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	dnserrors "go.miloapis.com/dns/internal/dns/errors"
+	"go.miloapis.com/dns/internal/dns/ownername"
 )
 
 func writePDNSAuthWithSQLite(t *testing.T, dir, apiKey string) {
@@ -93,7 +93,7 @@ func startPDNS(t *testing.T, apiKey string) (baseURL string, terminate func()) {
 func startPDNSLMDB(t *testing.T) (baseURL, apiKey string, terminate func()) {
 	t.Helper()
 	apiKey = "itest-key"
-	baseURL, terminate = startPDNSWith(t, "powerdns/pdns-auth-51:5.1.5", apiKey, writePDNSAuthWithLMDB)
+	baseURL, terminate = startPDNSWith(t, "powerdns/pdns-auth-51:5.1.7", apiKey, writePDNSAuthWithLMDB)
 	return baseURL, apiKey, terminate
 }
 

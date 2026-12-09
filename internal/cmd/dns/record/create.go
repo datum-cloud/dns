@@ -8,9 +8,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/rdata"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/util"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/cmd/dns/rdata"
+	"go.miloapis.com/dns/internal/cmd/dns/util"
 )
 
 type mutateOptions struct {
@@ -131,7 +131,7 @@ func runMutate(cmd *cobra.Command, args []string, opts *mutateOptions) error {
 	if err != nil {
 		return err
 	}
-	zone, err := resolveZone(ctx, c, args[0])
+	zone, err := resolveZone(ctx, c, args[0], util.VPCFromCmd(cmd))
 	if err != nil {
 		return err
 	}

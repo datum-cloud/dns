@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -126,7 +126,12 @@ func TestDeploymentRolesAuthorizeWorkerAndDiscoveryBoundaries(t *testing.T) {
 		{"product", "dnsregistrations", "", "publish", false},
 		{"customer", "dnszones", "", "create", true},
 		{"customer", "dnszoneassociations", "", "create", true},
-		{"customer", "dnsnamingpolicies", "", "create", true},
+		{"customer", "dnsrecordsets", "", "create", true},
+		{"customer", "dnsnamingpolicies", "", "get", true},
+		{"customer", "dnsnamingpolicies", "", "create", false},
+		{"customer", "dnsregistrations", "", "get", true},
+		{"customer", "dnsregistrations", "", "create", false},
+		{"customer", "dnsregistrations", "", "delete", false},
 		{"customer", "dnsresolvercontexts", "", "get", true},
 		{"customer", "dnsresolvercontexts", "", "patch", false},
 		{"customer", "dnsresolveraccessbindings", "", "create", false},

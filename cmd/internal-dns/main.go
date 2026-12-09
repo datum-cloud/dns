@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 
-	internruntime "go.miloapis.com/dns-operator/internal/internaldns/runtime"
+	internruntime "go.miloapis.com/dns/internal/internaldns/runtime"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -20,6 +20,7 @@ func main() {
 	flag.StringVar(&configPath, "config", "", "Absolute path to the internal DNS JSON configuration")
 	flag.StringVar(&opts.MetricsBindAddress, "metrics-bind-address", ":8080", "Control-plane metrics listener, or 0 to disable; the configuration's metricsBindAddress overrides it")
 	flag.StringVar(&opts.AgentMetricsBindAddress, "agent-metrics-bind-address", "0", "Agent metrics listener, or 0 to disable")
+	flag.StringVar(&opts.AgentHealthProbeBindAddress, "agent-health-probe-bind-address", "0", "Agent /healthz listener, or 0 to disable")
 	flag.StringVar(&opts.HealthProbeBindAddress, "health-probe-bind-address", ":8081", "Control-plane /healthz and /readyz listener, or 0 to disable")
 	// controller-runtime/client-go may install this standard flag from an init
 	// hook. Reuse it when present so the command keeps one stable contract.

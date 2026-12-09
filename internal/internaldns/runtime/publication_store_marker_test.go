@@ -5,7 +5,7 @@ package runtime
 import (
 	"testing"
 
-	dnsv1 "go.miloapis.com/dns-operator/api/v1alpha1"
+	dnsv1 "go.miloapis.com/dns/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -88,5 +88,29 @@ func TestAStopThenStartRolloutSwitchesTheActiveStore(t *testing.T) {
 	}
 	if err := claimPublicationStore(ctx, api, "platform", publicationStoreJetStream, false); err != nil {
 		t.Fatalf("replica on the switched store: %v", err)
+	}
+}
+
+func TestRegionalStoresCannotSwitchBack(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := dnsv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	api := fake.NewClientBuilder().WithScheme(s).Build()
+	ctx := t.Context()
+	if err := claimPublicationStore(ctx, api, "platform", publicationStoreJetStream, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := claimPublicationStore(ctx, api, "platform", publicationStoreRegional, true); err != nil {
+		t.Fatalf("a stopped rollout must switch to regional stores: %v", err)
+	}
+	if err := claimPublicationStore(ctx, api, "platform", publicationStoreRegional, true); err != nil {
+		t.Fatalf("a second region's control plane on regional stores: %v", err)
+	}
+	if err := claimPublicationStore(ctx, api, "platform", publicationStoreJetStream, true); err == nil {
+		t.Fatal("switched back from regional stores to the shared writer")
 	}
 }

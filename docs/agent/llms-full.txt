@@ -31,10 +31,16 @@ and a Programmed condition (whether it is live in the DNS backend).
 Reasons on Programmed fall into a few buckets:
 
 - Self-clearing, no customer action needed: Pending,
+  PendingPreviousZoneRemoval (the zone holds its domain and waits a few
+  minutes for another project's zone to stop serving),
   PendingDomainVerification (but see below — this one still needs the
   customer to act on a different object).
 - Needs a person to act, and never clears by itself: NotOwner, Conflict,
-  DNSZoneInUse.
+  InvalidDomain.
+- DNSZoneInUse: another zone holds the domain. With zone claims on, the
+  zone retries every minute and starts serving once the other zone is
+  deleted and any reservation of its name expires; if the other zone is
+  the customer's own, they can delete it.
 - Depends on the message: PDNSError. The same reason covers a value the
   customer typed wrong, a zone still coming up, and a backend hiccup —
   read the message, don't stop at the reason code.
@@ -134,9 +140,10 @@ actually pointed at Datum's nameservers. Those are two independent facts:
   customer to blame their registrar for a check that never ran.
 
 Domain ownership verification is a different, earlier gate entirely, on a
-separate Domain object. Until a domain passes verification, nothing about
-its DNS zone gets provisioned at all, no matter what the zone's own
-conditions say.
+separate Domain object. Where a zone reports PendingDomainVerification,
+nothing about it is provisioned until its domain passes verification.
+Where the platform serves zones before verification, a zone never reports
+that reason and serves as soon as it is accepted.
 
 ## DNSSEC is not supported
 

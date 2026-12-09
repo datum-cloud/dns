@@ -9,12 +9,13 @@ caused.
 
 ## Procedure
 
-1. Call `dns_zones_get` for the zone. Check whether it has a linked
-   Domain and whether that Domain is verified. If verification hasn't
-   completed, stop here: nothing else here is provisioned yet, no
-   matter what the zone's own conditions say. Load the
+1. Call `dns_zones_get` for the zone. Check whether it reports
+   PendingDomainVerification. If it does, stop here: nothing else here
+   is provisioned until its domain is verified. Load the
    `domain-verification` skill and hand that off — verification happens
-   on a different object than the one you're looking at.
+   on a different object than the one you're looking at. A zone that
+   doesn't report that reason isn't waiting on verification, even if
+   its Domain is unverified.
 
 2. Check the zone's Accepted condition. If it's False, the zone was
    rejected outright and never reached programming. The message names
@@ -59,8 +60,8 @@ caused.
 
 ## Do not
 
-- Do not tell a customer to fix delegation before their domain is
-  verified or their zone is programmed. The order in this skill exists
+- Do not tell a customer to fix delegation while their zone reports
+  PendingDomainVerification or before their zone is programmed. The order in this skill exists
   because each earlier gate blocks everything after it; skipping ahead
   produces advice that describes a problem the customer doesn't have
   yet.

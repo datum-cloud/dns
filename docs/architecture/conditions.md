@@ -24,7 +24,7 @@ The record set's own `Programmed` condition aggregates those entries. On current
 only one level down.
 
 > [!NOTE]
-> https://github.com/datum-cloud/dns-operator/pull/116 changes the aggregate to
+> https://github.com/datum-cloud/dns/pull/116 changes the aggregate to
 > carry the blocked record's own reason and name it in the message. The rule in
 > [Reading an unfamiliar reason](#reading-an-unfamiliar-reason) is written so it
 > holds either way.
@@ -42,7 +42,7 @@ These resolve without anyone touching anything, given time.
 | Reason | Where | What it means |
 |---|---|---|
 | `Pending` | `Accepted`, `Programmed` | No cause has been reported. The resource is still converging, or a dependency has not arrived yet. |
-| `PendingDomainVerification` | zone `Accepted` | The domain this zone serves has not completed ownership verification. Clears when verification finishes. |
+| `PendingDomainVerification` | zone `Accepted`, `Programmed` | The domain this zone serves has not completed ownership verification. Clears when verification finishes. Not set while the operator's `requireDomainVerification` is `false`. A zone served while it was `false` also reports it on `Programmed` when it goes back to `true`. |
 
 `Pending` deserves care. It is the absence of a cause, not a promise of
 progress. A record set waiting on a zone that nobody ever creates reports
@@ -62,7 +62,10 @@ retrying, and keeps failing, for as long as the cause stands.
 |---|---|---|---|
 | `NotOwner` | per-record `Programmed` | Another record set claimed this owner name first and holds it. | Whoever owns one of the two record sets removes their claim. |
 | `Conflict` | per-record `Programmed` | The backend refuses this record because it cannot coexist with data already at the name, such as a `CNAME` beside other types. | Remove the conflicting data, or move the record to another name. |
-| `DNSZoneInUse` | zone `Accepted` and `Programmed` | Another zone already claims this domain. | Release the other zone, or use a different domain. |
+| `DNSZoneInUse` | zone `Accepted` and `Programmed` | Another zone already claims this domain. With zone claims on, the message says whether another project's zone holds the same name, a parent, or a child, and the zone is retried every minute. | Delete the other zone if it's yours, or use a different domain. With zone claims on, the zone starts serving once the other zone is deleted and any reservation of its name expires. |
+| `InvalidDomain` | zone `Accepted` and `Programmed` | With zone claims on, the zone's name is a public suffix, such as `co.uk`. | Create the zone for a domain registered under the suffix. |
+| `ClaimSetFull` | zone `Accepted` and `Programmed` | With zone claims on, the zone's registered domain already holds `zoneClaims.maxEntries` zones, or has more accounting records and platform-declared zones than `zoneClaims.maxEntries` and so can't be imported into a claim set. Zones that already serve keep serving. Retried every minute. | An operator raises the limit, up to 1024, or zones under the domain are deleted. |
+| `PendingPreviousZoneRemoval` | zone `Accepted` and `Programmed` | With zone claims on, the zone holds its domain and waits for another project's overlapping zone to stop serving. Retried every 10 seconds. | Nobody. It clears once the other zone's served copy is gone, normally within a few minutes. |
 | `TargetUnresolved` | ALIAS record set `TargetResolved` | An ALIAS target resolves to no A or AAAA address, so the name answers SERVFAIL. The record is still `Programmed`. | Whoever owns the target restores it, or the record set points at a live target. |
 
 `NotOwner` is the one most often mistaken for a transient state. It is not.

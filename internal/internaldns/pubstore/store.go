@@ -16,8 +16,9 @@ import (
 	"time"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
-	dnsv1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/internaldns/transport"
+	dnsv1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/internaldns/model"
+	"go.miloapis.com/dns/internal/internaldns/transport"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -58,7 +59,9 @@ var (
 	chunkKind     = &storedKind{prefix: "chk.", resource: dnsResource("dnspublicationchunks"), newObj: func() client.Object { return &dnsv1.DNSPublicationChunk{} }}
 	outboxKind    = &storedKind{prefix: "out.", resource: dnsResource("dnstransportoutboxes"), status: true, indexed: true, newObj: func() client.Object { return &dnsv1.DNSTransportOutbox{} }}
 	shardKind     = &storedKind{prefix: "shd.", resource: schema.GroupResource{Resource: "configmaps"}, indexed: true, newObj: func() client.Object { return &corev1.ConfigMap{} }}
-	storedKinds   = []*storedKind{ownershipKind, manifestKind, chunkKind, outboxKind, shardKind}
+	// Member leases stay in the home bucket so every region's sink reads them.
+	memberKind  = &storedKind{prefix: "mbr.", resource: schema.GroupResource{Resource: "configmaps"}, newObj: func() client.Object { return &corev1.ConfigMap{} }}
+	storedKinds = []*storedKind{ownershipKind, manifestKind, chunkKind, outboxKind, shardKind, memberKind}
 )
 
 // WatchFilter names the keys the store's index follows. Chunks stay out of it:
@@ -93,6 +96,9 @@ func storedKindFor(obj k8sruntime.Object, name string) *storedKind {
 		if strings.HasPrefix(name, shardOwnerPrefix) {
 			return shardKind
 		}
+		if strings.HasPrefix(name, model.MemberLeasePrefix) {
+			return memberKind
+		}
 	}
 	return nil
 }
@@ -126,10 +132,15 @@ type PublicationStore struct {
 
 	scope []string
 
-	mu      *sync.RWMutex
-	index   map[string]indexed
-	pending map[string]bool
-	synced  chan struct{}
+	// regionsOnly, when set, holds the region tokens this store's control
+	// plane publishes while every other region runs its own; see OnlyRegions.
+	regionsOnly map[string]bool
+
+	mu          *sync.RWMutex
+	index       map[string]indexed
+	pending     map[string]bool
+	synced      chan struct{}
+	subscribers *subscribers
 }
 
 const regionLabel = "internal-dns.miloapis.com/region"
@@ -145,7 +156,47 @@ func New(api client.Client, kv KV) *PublicationStore {
 // so committing a zone needs only the home broker. Buckets are keyed by physical bucket, so regions that share
 // a broker name the same one.
 func NewRegional(api client.Client, home string, buckets map[string]KV, regions map[string]string) *PublicationStore {
-	return &PublicationStore{Client: api, home: home, buckets: buckets, regions: regions, now: time.Now, mu: &sync.RWMutex{}, index: map[string]indexed{}, pending: map[string]bool{}, synced: make(chan struct{})}
+	return &PublicationStore{Client: api, home: home, buckets: buckets, regions: regions, now: time.Now, mu: &sync.RWMutex{}, index: map[string]indexed{}, pending: map[string]bool{}, synced: make(chan struct{}), subscribers: &subscribers{}}
+}
+
+// regionsKey records which regions' control plane owns a bucket. It matches no
+// record prefix, so the index never follows it.
+const regionsKey = "regions"
+
+// OnlyRegions marks this store as one region's own: its control plane
+// publishes only regions, and serving outboxes for any other region, left by
+// a control plane that once published every region, are collected because
+// nothing here exports them. Call it before Start.
+func (s *PublicationStore) OnlyRegions(regions []string) {
+	s.regionsOnly = map[string]bool{}
+	for _, region := range regions {
+		s.regionsOnly[model.SafeToken(region)] = true
+	}
+}
+
+// ClaimRegions records regions as the owners of the home bucket, and refuses
+// a bucket another region's control plane owns: two regions sharing a bucket
+// would compete for the same zone leases with different serving targets.
+// Moving a bucket to other regions means deleting its regions key first.
+func (s *PublicationStore) ClaimRegions(ctx context.Context, regions []string) error {
+	sorted := append([]string(nil), regions...)
+	sort.Strings(sorted)
+	want := []byte(strings.Join(sorted, ","))
+	kv := s.buckets[s.home]
+	current, _, err := kv.Get(ctx, regionsKey)
+	if errors.Is(err, transport.ErrKVNotFound) {
+		if _, err := kv.Create(ctx, regionsKey, want); err == nil || !errors.Is(err, transport.ErrKVExists) {
+			return err
+		}
+		current, _, err = kv.Get(ctx, regionsKey)
+	}
+	if err != nil {
+		return fmt.Errorf("read the bucket's region claim: %w", err)
+	}
+	if bytes.Equal(current, want) {
+		return nil
+	}
+	return fmt.Errorf("publication bucket belongs to the control plane for regions %q, not %q; give each region its own bucket, or, with every control plane on it stopped, delete the bucket's %q key to hand it to other regions", current, want, regionsKey)
 }
 
 // View is the store as one region's loops use it: a record not yet in the
@@ -361,37 +412,47 @@ func kindForKey(key string) *storedKind {
 	return nil
 }
 
-// apply records a bucket value in the index. A settled outbox is kept without
-// its payload, because nothing sends it again; a listed settled outbox
-// therefore carries no payload.
 func (s *PublicationStore) apply(bucket, key string, revision uint64, value []byte) {
 	kind := kindForKey(key)
 	if kind == nil || !kind.indexed {
 		return
 	}
-	var obj client.Object
-	if value != nil {
-		obj = kind.newObj()
-		if err := decodeStored(value, revision, obj); err != nil {
-			return
-		}
-		if out, ok := obj.(*dnsv1.DNSTransportOutbox); ok && settled(out) {
-			out.Spec.Payload = nil
-		}
+	obj, ok := indexedObject(kind, revision, value)
+	if !ok {
+		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if current, ok := s.index[key]; ok && current.bucket == bucket && current.revision >= revision {
+	current, held := s.index[key]
+	if held && current.bucket == bucket && current.revision >= revision {
 		return
 	}
 	if obj == nil {
-		if current, ok := s.index[key]; ok && current.bucket != bucket {
-			return
+		if !held || current.bucket == bucket {
+			delete(s.index, key)
 		}
-		delete(s.index, key)
 		return
 	}
 	s.index[key] = indexed{bucket: bucket, revision: revision, obj: obj}
+	s.subscribers.publish(current.obj, obj)
+}
+
+// indexedObject decodes a bucket value as the index keeps it, nil for a
+// deleted record. A settled outbox is kept without its payload, because
+// nothing sends it again; a listed settled outbox therefore carries no
+// payload.
+func indexedObject(kind *storedKind, revision uint64, value []byte) (client.Object, bool) {
+	if value == nil {
+		return nil, true
+	}
+	obj := kind.newObj()
+	if err := decodeStored(value, revision, obj); err != nil {
+		return nil, false
+	}
+	if out, ok := obj.(*dnsv1.DNSTransportOutbox); ok && settled(out) {
+		out.Spec.Payload = nil
+	}
+	return obj, true
 }
 
 func decodeStored(value []byte, revision uint64, obj client.Object) error {

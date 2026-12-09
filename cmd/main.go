@@ -11,7 +11,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
+
+	"go.miloapis.com/dns/internal/privatereplication"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/clientcmd"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -39,11 +46,11 @@ import (
 	mcsingle "sigs.k8s.io/multicluster-runtime/providers/single"
 
 	networkingv1alpha "go.datum.net/network-services-operator/api/v1alpha"
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/config"
-	"go.miloapis.com/dns-operator/internal/controller"
-	"go.miloapis.com/dns-operator/internal/dns"
-	dnswebhook "go.miloapis.com/dns-operator/internal/webhook"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/config"
+	"go.miloapis.com/dns/internal/controller"
+	"go.miloapis.com/dns/internal/dns"
+	dnswebhook "go.miloapis.com/dns/internal/webhook"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -51,8 +58,9 @@ import (
 // namespace, so with one lease between them only one of their pods would lead.
 // The agents keep the original name, so a rollout never runs two agent leaders.
 const (
-	downstreamLeaseName = "1813fe7c.datum.cloud"
-	replicatorLeaseName = "replicator.dns.networking.miloapis.com"
+	downstreamLeaseName        = "1813fe7c.datum.cloud"
+	replicatorLeaseName        = "replicator.dns.networking.miloapis.com"
+	privateReplicatorLeaseName = "private-replicator.dns.networking.miloapis.com"
 )
 
 // The lease's own client limits, apart from the manager's.
@@ -102,6 +110,7 @@ func main() {
 	var tlsOpts []func(*tls.Config)
 
 	var role string
+	var privateHubKubeconfig string
 	var serverConfigFile string
 	var controllerClass string
 	var controllerClassType string
@@ -132,7 +141,9 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.StringVar(&serverConfigFile, "server-config", "", "path to the server config file")
-	flag.StringVar(&role, "role", "downstream", "Role for this binary: downstream|replicator|all")
+	flag.StringVar(&role, "role", "downstream", "Role for this binary: downstream|replicator|private-replicator|all")
+	flag.StringVar(&privateHubKubeconfig, "private-hub-kubeconfig", "",
+		"Kubeconfig for the federation hub the private-replicator role copies private DNS objects into")
 
 	// specifies the class name (DNSZoneClass.metadata.name) which this controller should reconcile zones for
 	flag.StringVar(
@@ -159,7 +170,6 @@ func main() {
 		"version", version, "gitCommit", gitCommit,
 		"gitTreeState", gitTreeState, "buildDate", buildDate)
 
-	var serverConfig config.DNSOperator
 	var configData []byte
 	if len(serverConfigFile) > 0 {
 		var err error
@@ -170,14 +180,11 @@ func main() {
 		}
 	}
 
-	if err := runtime.DecodeInto(codecs.UniversalDecoder(), configData, &serverConfig); err != nil {
-		setupLog.Error(err, "unable to decode server config")
+	serverConfig, err := loadServerConfig(configData)
+	if err != nil {
+		setupLog.Error(err, "invalid server config")
 		os.Exit(1)
 	}
-
-	// Ensure defaults are applied even if the decoded config was empty/partial.
-	// (The scheme defaulting may already have done this, but this makes it explicit.)
-	config.SetObjectDefaults_DNSOperator(&serverConfig)
 
 	setupLog.Info("server config", "config", serverConfig)
 
@@ -312,6 +319,17 @@ func main() {
 		}
 		return
 
+	case "private-replicator":
+		if err := runPrivateReplicator(serverConfig, privateHubKubeconfig, withLeaderElection(ctrl.Options{
+			Scheme:                 scheme,
+			Metrics:                metricsServerOptions,
+			HealthProbeBindAddress: probeAddr,
+		}, ctrl.GetConfigOrDie(), privateReplicatorLeaseName, le)); err != nil {
+			setupLog.Error(err, "problem running private replicator")
+			os.Exit(1)
+		}
+		return
+
 	case "replicator":
 		// Build downstream cluster from server config
 		downstreamRestConfig, err := serverConfig.DownstreamResourceManagement.RestConfig()
@@ -349,14 +367,27 @@ func main() {
 		// --- register controllers BEFORE starting provider/manager ---
 		if err := (&controller.DNSRecordSetReplicator{
 			DownstreamClient: downstreamCluster.GetClient(),
+			ZoneClaims:       serverConfig.Controllers.DNSZoneReplicator.ZoneClaims.Enabled,
 		}).SetupWithManager(mcmgr, downstreamCluster); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "DNSRecordSetReplicator")
 			os.Exit(1)
 		}
-		if err := (&controller.DNSZoneReplicator{
-			DownstreamClient:    downstreamCluster.GetClient(),
-			AccountingNamespace: serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
-		}).SetupWithManager(mcmgr, downstreamCluster); err != nil {
+		zoneReplicator := &controller.DNSZoneReplicator{
+			DownstreamClient:        downstreamCluster.GetClient(),
+			AccountingNamespace:     serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
+			ServeBeforeVerification: serverConfig.Controllers.DNSZoneReplicator.ServeBeforeVerification(),
+		}
+		if claims := serverConfig.Controllers.DNSZoneReplicator.ZoneClaims; claims.Enabled {
+			zoneReplicator.ZoneClaims = &controller.ZoneClaims{
+				Reader:            downstreamCluster.GetAPIReader(),
+				Writer:            downstreamCluster.GetClient(),
+				Namespace:         serverConfig.DownstreamResourceManagement.DNSZoneAccountingNamespace,
+				MaxEntries:        claims.MaxEntries,
+				ReservationPeriod: claims.ReservationPeriod.Duration,
+				Accounting:        downstreamCluster.GetAPIReader(),
+			}
+		}
+		if err := zoneReplicator.SetupWithManager(mcmgr, downstreamCluster); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "DNSZoneReplicator")
 			os.Exit(1)
 		}
@@ -602,4 +633,78 @@ func ignoreCanceled(err error) error {
 		return nil
 	}
 	return err
+}
+
+var projectGVK = schema.GroupVersionKind{Group: "resourcemanager.miloapis.com", Version: "v1alpha1", Kind: "Project"}
+
+// runPrivateReplicator copies every project's private DNS objects into the
+// federation hub and mirrors region status and region writes back.
+func runPrivateReplicator(serverConfig config.DNSOperator, hubKubeconfig string, opts ctrl.Options) error {
+	if hubKubeconfig == "" {
+		return errors.New("--private-hub-kubeconfig is required for the private-replicator role")
+	}
+	hubConfig, err := clientcmd.BuildConfigFromFlags("", hubKubeconfig)
+	if err != nil {
+		return fmt.Errorf("load hub kubeconfig: %w", err)
+	}
+	hub, err := cluster.New(hubConfig, func(o *cluster.Options) { o.Scheme = opts.Scheme })
+	if err != nil {
+		return fmt.Errorf("create hub cluster: %w", err)
+	}
+	cfg := ctrl.GetConfigOrDie()
+	deploymentCluster, err := cluster.New(cfg, func(o *cluster.Options) { o.Scheme = opts.Scheme })
+	if err != nil {
+		return fmt.Errorf("create local cluster: %w", err)
+	}
+	runnables, mcmgr, err := newReplicatorManager(serverConfig, cfg, deploymentCluster, opts)
+	if err != nil {
+		return err
+	}
+	discoveryConfig, err := serverConfig.Discovery.DiscoveryRestConfig()
+	if err != nil {
+		return fmt.Errorf("load discovery config: %w", err)
+	}
+	projects, err := client.New(discoveryConfig, client.Options{})
+	if err != nil {
+		return fmt.Errorf("create project client: %w", err)
+	}
+	projectUID := func(ctx context.Context, name multicluster.ClusterName) (types.UID, error) {
+		project := &unstructured.Unstructured{}
+		project.SetGroupVersionKind(projectGVK)
+		parts := strings.Split(string(name), "/")
+		if err := projects.Get(ctx, client.ObjectKey{Name: parts[len(parts)-1]}, project); err != nil {
+			return "", err
+		}
+		return project.GetUID(), nil
+	}
+	for _, kind := range privatereplication.Kinds {
+		replicator := &privatereplication.Replicator{GVK: kind, Hub: hub.GetClient(), ProjectUID: projectUID}
+		if err := replicator.SetupWithManager(mcmgr); err != nil {
+			return fmt.Errorf("set up %s replicator: %w", kind.Kind, err)
+		}
+	}
+	if err := (&privatereplication.StatusMirror{Hub: hub.GetClient()}).SetupWithManager(mcmgr, hub); err != nil {
+		return fmt.Errorf("set up status mirror: %w", err)
+	}
+	for _, kind := range privatereplication.RegionWritable {
+		mirror := &privatereplication.ObjectMirror{GVK: kind, Hub: hub.GetClient()}
+		if err := mirror.SetupWithManager(mcmgr, hub); err != nil {
+			return fmt.Errorf("set up %s mirror: %w", kind.Kind, err)
+		}
+	}
+	return runReplicator(ctrl.SetupSignalHandler(), runnables, hub, mcmgr)
+}
+
+// loadServerConfig decodes the operator config, applies its defaults, and
+// refuses a config the operator can't run safely.
+func loadServerConfig(data []byte) (config.DNSOperator, error) {
+	var c config.DNSOperator
+	if err := runtime.DecodeInto(codecs.UniversalDecoder(), data, &c); err != nil {
+		return c, fmt.Errorf("unable to decode server config: %w", err)
+	}
+	config.SetObjectDefaults_DNSOperator(&c)
+	if err := c.Controllers.DNSZoneReplicator.Validate(); err != nil {
+		return c, err
+	}
+	return c, nil
 }

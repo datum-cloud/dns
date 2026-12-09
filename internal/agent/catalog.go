@@ -9,7 +9,7 @@ package agent
 import (
 	"time"
 
-	sharedutil "go.miloapis.com/dns-operator/internal/dns/util"
+	sharedutil "go.miloapis.com/dns/internal/dns/util"
 )
 
 // Actionability says who has to do something about a condition.
@@ -119,7 +119,7 @@ const (
 )
 
 // catalog is the full reason vocabulary. Entries key off
-// go.miloapis.com/dns-operator/internal/dns/util's exported reason constants
+// go.miloapis.com/dns/internal/dns/util's exported reason constants
 // rather than string literals so the two cannot drift silently;
 // TestCatalogCoversEveryKnownReason enforces completeness.
 var catalog = []ReasonInfo{
@@ -154,12 +154,22 @@ var catalog = []ReasonInfo{
 		ExpectedDuration: windowBackendProgramming,
 	},
 	{
+		Reason:         sharedutil.ReasonPendingPreviousZoneRemoval,
+		ConditionTypes: []string{sharedutil.CondAccepted, sharedutil.CondProgrammed},
+		Actionability:  ActionabilityTransient,
+		Explanation: "This zone now holds its domain, and is waiting for another project's zone that " +
+			"overlaps it to stop serving. It starts serving on its own within a few minutes.",
+		Remediation:      remediationWait,
+		ExpectedDuration: windowBackendProgramming,
+	},
+	{
 		Reason:         sharedutil.ReasonPendingDomainVerification,
 		ConditionTypes: []string{sharedutil.CondAccepted, sharedutil.CondProgrammed},
 		Actionability:  ActionabilityUser,
-		Explanation: "This domain has not been verified as yours yet. Nothing programs into the DNS " +
-			"backend until verification finishes, and verification is a separate step the customer " +
-			"completes — Datum cannot finish it for them.",
+		Explanation: "This domain has not been verified as yours yet, and the platform requires " +
+			"verification before serving. Nothing programs into the DNS backend until verification " +
+			"finishes, and verification is a separate step the customer completes — Datum cannot " +
+			"finish it for them.",
 		Remediation:      "Complete domain verification: follow the instructions on the Domain object.",
 		Skill:            SkillDomainVerification,
 		ExpectedDuration: windowDomainVerification,
@@ -184,6 +194,18 @@ var catalog = []ReasonInfo{
 		Remediation: "Find the older record set holding this name and decide which one should survive — " +
 			"delete or rename the loser.",
 		Skill: SkillRecordNotOwner,
+	},
+	{
+		Reason:         sharedutil.ReasonDNSZoneInUse,
+		ConditionTypes: []string{sharedutil.CondAccepted, sharedutil.CondProgrammed},
+		Actionability:  ActionabilityUser,
+		Explanation: "Another zone already holds this domain, so this one is not served. When zone " +
+			"claims are on, the message says whether the other zone holds the same name, a parent, " +
+			"or a child, and this zone is retried every minute and starts serving once that zone is " +
+			"deleted and any reservation of its name expires. When zone claims are off, it is not retried.",
+		Remediation: "If the zone holding the domain is yours, delete it or use a different domain. " +
+			"Otherwise, with zone claims on, this zone serves once the other zone is deleted and any " +
+			"reservation of its name expires; with them off, delete and recreate this zone after that.",
 	},
 
 	// ------------------------------------------------------------- conflict
@@ -217,12 +239,22 @@ var catalog = []ReasonInfo{
 
 	// --------------------------------------------------------------- platform
 	{
-		Reason:         sharedutil.ReasonDNSZoneInUse,
-		ConditionTypes: []string{sharedutil.CondAccepted},
+		Reason:         sharedutil.ReasonClaimSetFull,
+		ConditionTypes: []string{sharedutil.CondAccepted, sharedutil.CondProgrammed},
 		Actionability:  ActionabilityPlatform,
-		Explanation: "Another zone already owns this domain in Datum's records, so this one cannot be " +
-			"provisioned. This is not something a customer can see or cause from their own project.",
+		Explanation: "The registered domain this zone belongs to already holds the most zones Datum " +
+			"records for one domain, so this zone cannot be admitted. It is retried every minute. " +
+			"The same reason appears when zone claims are turned on for a domain that already has more " +
+			"zones than that limit: its claims can't be imported, so no new zone in it is admitted, " +
+			"while zones that already serve keep serving. An operator raises zoneClaims.maxEntries, up to 1024.",
 		Remediation: remediationEscalate,
+	},
+	{
+		Reason:         sharedutil.ReasonInvalidDomain,
+		ConditionTypes: []string{sharedutil.CondAccepted, sharedutil.CondProgrammed},
+		Actionability:  ActionabilityUser,
+		Explanation:    "The zone's name is a public suffix, such as co.uk, which no single zone can claim.",
+		Remediation:    "Create the zone for a domain registered under the suffix instead, such as example.co.uk.",
 	},
 }
 

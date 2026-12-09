@@ -1,6 +1,8 @@
-module go.miloapis.com/dns-operator/tools
+module go.miloapis.com/dns/tools
 
 go 1.26.0
+
+toolchain go1.27.4
 
 tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 

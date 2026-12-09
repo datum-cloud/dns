@@ -8,7 +8,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
 )
 
 const (
@@ -17,19 +17,22 @@ const (
 	CondDiscovered     = "Discovered"
 	CondTargetResolved = "TargetResolved"
 
-	ReasonAccepted                  = "Accepted"
-	ReasonPending                   = "Pending"
-	ReasonInvalidDNSRecordSet       = "InvalidDNSRecordSet"
-	ReasonProgrammed                = "Programmed"
-	ReasonDiscovered                = "Discovered"
-	ReasonDNSZoneInUse              = "DNSZoneInUse"
-	ReasonNotOwner                  = "NotOwner"
-	ReasonPDNSError                 = "PDNSError"
-	ReasonConflict                  = "Conflict"
-	ReasonPendingDomainVerification = "PendingDomainVerification"
-	ReasonTargetResolved            = "TargetResolved"
-	ReasonTargetUnresolved          = "TargetUnresolved"
-	ReasonTargetLookupFailed        = "TargetLookupFailed"
+	ReasonAccepted                   = "Accepted"
+	ReasonPending                    = "Pending"
+	ReasonInvalidDNSRecordSet        = "InvalidDNSRecordSet"
+	ReasonProgrammed                 = "Programmed"
+	ReasonDiscovered                 = "Discovered"
+	ReasonDNSZoneInUse               = "DNSZoneInUse"
+	ReasonNotOwner                   = "NotOwner"
+	ReasonPDNSError                  = "PDNSError"
+	ReasonConflict                   = "Conflict"
+	ReasonPendingDomainVerification  = "PendingDomainVerification"
+	ReasonInvalidDomain              = "InvalidDomain"
+	ReasonClaimSetFull               = "ClaimSetFull"
+	ReasonPendingPreviousZoneRemoval = "PendingPreviousZoneRemoval"
+	ReasonTargetResolved             = "TargetResolved"
+	ReasonTargetUnresolved           = "TargetUnresolved"
+	ReasonTargetLookupFailed         = "TargetLookupFailed"
 )
 
 const (

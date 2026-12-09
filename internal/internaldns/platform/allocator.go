@@ -8,11 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/internaldns/model"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/internaldns/model"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -23,6 +24,7 @@ import (
 
 const leaseLabel = "internal-dns.miloapis.com/address-lease"
 const destinationProjectLabel = "internal-dns.miloapis.com/destination-project"
+const leaseAllocatedAnnotation = "internal-dns.miloapis.com/allocated-at"
 
 type AddressLease struct {
 	Owner          string    `json:"owner"`
@@ -33,8 +35,8 @@ type AddressLease struct {
 }
 
 // Allocator reserves all generated addresses through atomic, globally named Kubernetes address claims.
-// Each owner has its own lease, avoiding a fleet-wide size limit or write lock. Regional leases are retained after revocation: those addresses
-// are never reused by another resolver context lifetime. Service destination claims are released once no binding routes them.
+// Each owner has its own lease, avoiding a fleet-wide size limit or write lock. Regional claims and leases are released by
+// ReleaseRegionalAddresses, and service destination claims by ReleaseDestinations, once no binding or committed serving snapshot routes them.
 type Allocator struct {
 	Client        client.Client
 	Namespace     string
@@ -45,6 +47,12 @@ type Allocator struct {
 	// RegionClient, when set, is the client a region's serving snapshot is
 	// read with, so one region's broker never holds up another's.
 	RegionClient func(region string) client.Client
+	// Regions, when set, are the only regions whose destination claims this
+	// allocator releases; each other region's control plane releases its own.
+	Regions []string
+	// NoClaims is set when every address is supplied and no claims are made:
+	// the release sweep still frees old claims but restores none.
+	NoClaims bool
 }
 
 // Allocate leases a context's regional address in a region. A region on the
@@ -64,14 +72,98 @@ func (a *Allocator) Allocate(ctx context.Context, projectUID, contextUID types.U
 	if err != nil {
 		return "", err
 	}
-	// A region's pool is fixed once leased from: a lease outside it means the
-	// pool was renumbered, and its regional router no longer routes the lease.
-	if own {
-		if address, parseErr := netip.ParseAddr(lease.ClusterAddress); parseErr != nil || !prefix.Contains(address) {
-			return "", fmt.Errorf("region %q lease %s is outside its regional pool %s; regional pools cannot be renumbered", region, lease.ClusterAddress, prefix)
+	// A lease outside the pool predates a change of the region's range. The
+	// context gets an address in the new range; its old claim is freed by the
+	// release sweep once nothing routes it.
+	if address, parseErr := netip.ParseAddr(lease.ClusterAddress); parseErr != nil || !prefix.Contains(address.Unmap()) {
+		if err := a.dropLease(ctx, owner, prefix); err != nil {
+			return "", err
+		}
+		if lease, err = a.reserve(ctx, string(projectUID), string(contextUID), owner, prefix); err != nil {
+			return "", err
 		}
 	}
 	return lease.ClusterAddress, nil
+}
+
+// ValidateRegional refuses a supplied regional address outside the region's
+// regional resolver pool, since the region's router routes only that pool.
+func (a *Allocator) ValidateRegional(region, address string) error {
+	prefix, err := a.prefixFor(region)
+	if err != nil {
+		return err
+	}
+	parsed, err := netip.ParseAddr(address)
+	if err != nil || parsed.Zone() != "" || !prefix.Contains(parsed.Unmap()) {
+		return fmt.Errorf("%w: regional address %q must be inside the region's regional resolver pool %s", model.ErrDestinationRefused, address, prefix)
+	}
+	return nil
+}
+
+// ClaimRegional reserves a supplied regional address for the context, under
+// the claim the allocator itself would hold, so the allocator never hands the
+// address to another context.
+func (a *Allocator) ClaimRegional(ctx context.Context, projectUID, contextUID types.UID, region, address string) error {
+	if a.Client == nil || a.Namespace == "" || projectUID == "" || contextUID == "" {
+		return fmt.Errorf("allocator requires a client, namespace, and immutable project/context identities")
+	}
+	if err := a.ValidateRegional(region, address); err != nil {
+		return err
+	}
+	address = netip.MustParseAddr(address).Unmap().String()
+	owner := a.regionalOwner(projectUID, contextUID, region)
+	claim := a.regionalClaim(owner, address)
+	var existing corev1.ConfigMap
+	switch err := a.Client.Get(ctx, client.ObjectKeyFromObject(claim), &existing); {
+	case err == nil:
+	case apierrors.IsNotFound(err):
+		if err := a.Client.Create(ctx, claim); err == nil {
+			existing = *claim
+		} else if !apierrors.IsAlreadyExists(err) {
+			return err
+		} else if err := a.Client.Get(ctx, client.ObjectKeyFromObject(claim), &existing); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+	if existing.Data["owner"] != owner || existing.Data["address"] != address {
+		return fmt.Errorf("%w: regional address is already reserved", model.ErrDestinationRefused)
+	}
+	if claimed, err := a.destinationClaimed(ctx, address); err != nil {
+		return err
+	} else if claimed {
+		if err := a.deleteClaim(ctx, &existing); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: regional address is reserved as a service destination", model.ErrDestinationRefused)
+	}
+	return nil
+}
+
+func (a *Allocator) regionalOwner(projectUID, contextUID types.UID, region string) string {
+	owner := string(projectUID) + "/" + string(contextUID)
+	if _, own := a.RegionalPrefixes[region]; own {
+		owner += "/" + region
+	}
+	return owner
+}
+
+// RegionalClaimedByOther reports, without writing, whether another context
+// holds a regional claim on address.
+func (a *Allocator) RegionalClaimedByOther(ctx context.Context, projectUID, contextUID types.UID, region, address string) (bool, error) {
+	parsed, err := netip.ParseAddr(address)
+	if err != nil {
+		return false, err
+	}
+	var claim corev1.ConfigMap
+	if err := a.Client.Get(ctx, client.ObjectKey{Namespace: a.Namespace, Name: "dns-address-claim-" + model.OpaqueToken(parsed.Unmap().String())}, &claim); apierrors.IsNotFound(err) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	owner := claim.Data["owner"]
+	return owner != a.regionalOwner(projectUID, contextUID, region) && owner != string(projectUID)+"/"+string(contextUID), nil
 }
 
 // ClaimDestination atomically reserves an integration-selected service
@@ -175,7 +267,7 @@ func (a *Allocator) ReleaseDestinations(ctx context.Context, projectUID types.UI
 	for i := range claims.Items {
 		claim := &claims.Items[i]
 		region, address := claim.Data["region"], claim.Data["address"]
-		if region == "" || !strings.HasPrefix(claim.Data["owner"], string(projectUID)+"/") || held[model.DestinationKey(region, address)] {
+		if region == "" || !strings.HasPrefix(claim.Data["owner"], string(projectUID)+"/") || held[model.DestinationKey(region, address)] || len(a.Regions) > 0 && !slices.Contains(a.Regions, region) {
 			continue
 		}
 		if bindings == nil {
@@ -275,7 +367,13 @@ func (a *Allocator) reserve(ctx context.Context, projectUID, contextUID, owner s
 	key := client.ObjectKey{Namespace: a.Namespace, Name: "dns-address-owner-" + model.OpaqueToken(owner)}
 	var stored corev1.ConfigMap
 	if err := a.Client.Get(ctx, key, &stored); err == nil {
-		return decodeLease(stored, owner)
+		lease, err := decodeLease(stored, owner)
+		if err != nil {
+			return lease, err
+		}
+		if reused, err := a.reuseLease(ctx, &stored, lease); err != nil || reused {
+			return lease, err
+		}
 	} else if !apierrors.IsNotFound(err) {
 		return AddressLease{}, err
 	}
@@ -283,13 +381,16 @@ func (a *Allocator) reserve(ctx context.Context, projectUID, contextUID, owner s
 		candidate := AddressLease{Owner: owner, ProjectUID: projectUID, ContextUID: contextUID, CreatedAt: time.Now().UTC()}
 
 		candidate.ClusterAddress = addressInPrefix(parsed, owner+"/cluster", salt)
-		claim := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "dns-address-claim-" + model.OpaqueToken(candidate.ClusterAddress), Namespace: a.Namespace, Labels: map[string]string{leaseLabel: "true"}}, Data: map[string]string{"owner": owner, "address": candidate.ClusterAddress}}
+		claim := a.regionalClaim(owner, candidate.ClusterAddress)
 		if err := a.Client.Create(ctx, claim); apierrors.IsAlreadyExists(err) {
 			if err := a.Client.Get(ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
 				return AddressLease{}, err
 			}
 			if claim.Data["owner"] != owner || claim.Data["address"] != candidate.ClusterAddress {
 				continue
+			}
+			if err := a.stamp(ctx, claim); err != nil {
+				return AddressLease{}, err
 			}
 		} else if err != nil {
 			return AddressLease{}, err
@@ -323,6 +424,101 @@ func (a *Allocator) reserve(ctx context.Context, projectUID, contextUID, owner s
 		return candidate, nil
 	}
 	return AddressLease{}, fmt.Errorf("address collision budget exhausted")
+}
+
+// reuseLease stamps an existing lease as just allocated, so a release sweep
+// that read it before this allocation fails its versioned delete, and one that
+// reads it after treats it as new. The lease's claim is recreated if missing.
+// A lease whose address another owner has claimed is dropped, and false is
+// returned so a new address is reserved.
+func (a *Allocator) reuseLease(ctx context.Context, stored *corev1.ConfigMap, lease AddressLease) (bool, error) {
+	if err := a.stamp(ctx, stored); err != nil {
+		return false, err
+	}
+	switch claimed, err := a.holdClaim(ctx, lease.Owner, lease.ClusterAddress); {
+	case err != nil:
+		return false, err
+	case claimed:
+		return true, nil
+	default:
+		return false, a.deleteClaim(ctx, stored)
+	}
+}
+
+// holdClaim creates the owner's claim on address, or stamps the owner's
+// existing one, and reports false when another owner holds it.
+func (a *Allocator) holdClaim(ctx context.Context, owner, address string) (bool, error) {
+	claim := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "dns-address-claim-" + model.OpaqueToken(address), Namespace: a.Namespace, Labels: map[string]string{leaseLabel: "true"}}, Data: map[string]string{"owner": owner, "address": address}}
+	err := a.Client.Create(ctx, claim)
+	if err == nil {
+		return true, nil
+	}
+	if !apierrors.IsAlreadyExists(err) {
+		return false, err
+	}
+	if err := a.Client.Get(ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
+		return false, err
+	}
+	if claim.Data["owner"] != owner || claim.Data["address"] != address {
+		return false, nil
+	}
+	return true, a.stamp(ctx, claim)
+}
+
+// stamp marks a claim or lease as just allocated, so a release sweep that
+// read it earlier fails its versioned delete and a later one sees it inside
+// the grace period.
+func (a *Allocator) stamp(ctx context.Context, obj *corev1.ConfigMap) error {
+	base := obj.DeepCopy()
+	if obj.Annotations == nil {
+		obj.Annotations = map[string]string{}
+	}
+	obj.Annotations[leaseAllocatedAnnotation] = time.Now().UTC().Format(time.RFC3339Nano)
+	return a.Client.Patch(ctx, obj, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// Reclaim keeps a revived binding on its previous address when the address is
+// in the region's current range and its claim is still the context's, or can
+// be taken back, and allocates again otherwise.
+func (a *Allocator) Reclaim(ctx context.Context, projectUID, contextUID types.UID, region, address string) (string, error) {
+	prefix, err := a.prefixFor(region)
+	if err != nil {
+		return "", err
+	}
+	if parsed, err := netip.ParseAddr(address); err == nil && prefix.Contains(parsed.Unmap()) {
+		address = parsed.Unmap().String()
+		owner := string(projectUID) + "/" + string(contextUID)
+		if prefix, own := a.RegionalPrefixes[region]; own {
+			if pool, err := ParseRegionalPrefix(prefix); err == nil && pool.Contains(parsed.Unmap()) {
+				owner += "/" + region
+			}
+		}
+		if claimed, err := a.holdClaim(ctx, owner, address); err != nil || claimed {
+			return address, err
+		}
+	}
+	return a.Allocate(ctx, projectUID, contextUID, region)
+}
+
+func (a *Allocator) regionalClaim(owner, address string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "dns-address-claim-" + model.OpaqueToken(address), Namespace: a.Namespace, Labels: map[string]string{leaseLabel: "true"}}, Data: map[string]string{"owner": owner, "address": address}}
+}
+
+// dropLease keeps a lease another replica already moved into prefix.
+func (a *Allocator) dropLease(ctx context.Context, owner string, prefix netip.Prefix) error {
+	var stored corev1.ConfigMap
+	err := a.Client.Get(ctx, client.ObjectKey{Namespace: a.Namespace, Name: "dns-address-owner-" + model.OpaqueToken(owner)}, &stored)
+	if apierrors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if lease, err := decodeLease(stored, owner); err == nil {
+		if address, err := netip.ParseAddr(lease.ClusterAddress); err == nil && prefix.Contains(address.Unmap()) {
+			return nil
+		}
+	}
+	return a.deleteClaim(ctx, &stored)
 }
 
 func decodeLease(stored corev1.ConfigMap, owner string) (AddressLease, error) {

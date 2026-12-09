@@ -15,10 +15,10 @@ import (
 	"github.com/spf13/cobra"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/bind"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/rdata"
-	"go.miloapis.com/dns-operator/internal/cmd/dns/util"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/cmd/dns/bind"
+	"go.miloapis.com/dns/internal/cmd/dns/rdata"
+	"go.miloapis.com/dns/internal/cmd/dns/util"
 )
 
 // Diff vocabulary, shared with the compute plugin: two-space indent, "+" for an
@@ -123,7 +123,7 @@ func runApply(cmd *cobra.Command, domain, file string, prune, dryRun bool) error
 		return err
 	}
 
-	zone, err := resolveZone(ctx, c, domain)
+	zone, err := resolveZone(ctx, c, domain, util.VPCFromCmd(cmd))
 	if err != nil {
 		return err
 	}
@@ -171,7 +171,7 @@ func confirmApply(cmd *cobra.Command, zone *dnsv1alpha1.DNSZone, plan *plan, err
 	}
 	ok, err := util.ConfirmYesNo(cmd.InOrStdin(), errOut,
 		fmt.Sprintf("Apply %d %s to %s?",
-			len(plan.changes), pluralize(len(plan.changes), "change"), zone.Spec.DomainName),
+			len(plan.changes), pluralize(len(plan.changes), "change"), util.ZoneLabel(zone)),
 		false)
 	if err != nil {
 		return err

@@ -5,11 +5,13 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/internaldns/model"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/internaldns/model"
 	"golang.org/x/time/rate"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -37,11 +39,24 @@ type ReconcilerOptions struct {
 	LeaseDuration         time.Duration
 	Now                   func() time.Time
 	AddressAllocator      AddressAllocator
-	PrivateZoneClassName  string
+	// RequireSuppliedAddresses refuses access bindings without a regional
+	// address and makes no address claims: uniqueness is checked against the
+	// other resolver bindings instead.
+	RequireSuppliedAddresses bool
+	PrivateZoneClassName     string
 	// ManagedDomainSuffixes lists the suffixes a managed namespace domain must
 	// fall strictly below. Empty means DefaultManagedDomainSuffixes.
 	ManagedDomainSuffixes []string
 	ServingRegions        []ServingRegion
+	// Regions limits this reconciler to the serving regions its control plane
+	// publishes when each region runs its own. ServingRegions still lists every
+	// region, so contexts keep one shard assignment everywhere. Empty means
+	// this reconciler publishes every region.
+	Regions []string
+	// LocalInputs reads the project's objects from copies a federation hub
+	// placed in this control plane's cluster. The project API authors managed
+	// zones and associations, so this control plane only reads them.
+	LocalInputs bool
 	// PassSlots, when set, is shared by every project reconciler in a process
 	// and bounds how many project passes run at once, so a restart does not
 	// start a full pass of every project against the API server together.
@@ -58,12 +73,17 @@ type ReconcilerOptions struct {
 	// Stopping, when set and true, stops the reconciler taking or renewing
 	// zone leases so the process can release them before it exits.
 	Stopping func() bool
+	// ManifestChanges wakes a deleted zone's key when its tombstone's verdict
+	// changes. Per-zone reconcile requires it.
+	ManifestChanges ManifestChanges
 }
 
 type ServingRegion struct {
 	Region string
 	Shard  string
 }
+
+func (s ServingRegion) key() string { return s.Region + "\x00" + s.Shard }
 
 // AddressAllocator durably leases globally unique listener destinations. A
 // pure hash is only a candidate and is never sufficient proof of uniqueness.
@@ -73,6 +93,12 @@ type AddressAllocator interface {
 	Allocate(ctx context.Context, projectUID, contextUID types.UID, region string) (cluster string, err error)
 	ClaimDestination(context.Context, types.UID, types.UID, string, string, int32) error
 	ReleaseDestinations(ctx context.Context, projectUID types.UID, held map[string]bool) error
+	// Reclaim keeps a revived binding's address while its claim is the
+	// context's, and allocates again otherwise.
+	Reclaim(ctx context.Context, projectUID, contextUID types.UID, region, address string) (string, error)
+	ValidateRegional(region, address string) error
+	ClaimRegional(ctx context.Context, projectUID, contextUID types.UID, region, address string) error
+	RegionalClaimedByOther(ctx context.Context, projectUID, contextUID types.UID, region, address string) (bool, error)
 }
 
 func (o *ReconcilerOptions) defaults() {
@@ -107,6 +133,14 @@ func (o ReconcilerOptions) servingRegions() []ServingRegion {
 	return []ServingRegion{{Region: o.Region, Shard: o.Shard}}
 }
 
+// local reports whether this reconciler publishes region.
+func (o ReconcilerOptions) local(region string) bool {
+	return !o.regional() || slices.Contains(o.Regions, region)
+}
+
+// regional reports whether each region runs its own control plane.
+func (o ReconcilerOptions) regional() bool { return len(o.Regions) > 0 }
+
 type Options = ReconcilerOptions
 
 // Reconciler compiles records within a configured project scope.
@@ -123,6 +157,9 @@ type Reconciler struct {
 	queuedZones   sync.Map
 	zoneInputs    sync.Map
 	previousPlans sync.Map
+	// bindingsLabelled is set once every binding of the project carries the
+	// project label.
+	bindingsLabelled atomic.Bool
 }
 
 func (r *Reconciler) sourceReader() client.Reader {
@@ -167,7 +204,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		wait.Stop()
 	}
-	return r.reconcileProject(ctx, ns)
+	return r.reconcileProject(withListedBindings(ctx), ns)
 }
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -176,7 +213,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.APIReader = mgr.GetAPIReader()
 	}
 	enqueue := handler.EnqueueRequestsFromMapFunc(projectRequest)
-	controllerName := "internal-dns-control-plane-" + model.OpaqueToken(string(r.Options.ProjectUID))[:12]
+	// A project can have a source per namespace, and controller names are
+	// unique per process.
+	controllerName := "internal-dns-control-plane-" + model.OpaqueToken(string(r.Options.ProjectUID) + "/" + r.Options.ProjectNamespace)[:12]
 	// Every pass reconciles the whole project, so every event shares one key:
 	// the queue then holds at most one pending pass per project. Contribution
 	// status is written by this controller and never needs another pass.
@@ -200,8 +239,16 @@ const zoneWorkers = 4
 // setupPerZone watches record inputs per zone. The project pass keeps every
 // project-wide input and hands zones to the zone keys through zoneQueue.
 func (r *Reconciler) setupPerZone(mgr ctrl.Manager, name string, project handler.EventHandler) error {
+	if r.Options.ManifestChanges == nil {
+		return errors.New("per-zone reconcile needs ManifestChanges, or a deleted zone waits for the project pass's resync")
+	}
 	if r.Options.CachedZoneInputs {
 		if err := r.setupInputIndexes(mgr); err != nil {
+			return err
+		}
+	}
+	if r.Options.ProjectNamespace == "" {
+		if err := mgr.GetFieldIndexer().IndexField(context.Background(), &dnsv1alpha1.DNSZone{}, zoneUIDIndex, zoneUID); err != nil {
 			return err
 		}
 	}
@@ -218,6 +265,7 @@ func (r *Reconciler) setupPerZone(mgr ctrl.Manager, name string, project handler
 		Watches(&dnsv1alpha1.DNSZoneAssociation{}, project).Watches(&dnsv1alpha1.DNSNamingPolicy{}, project).
 		Watches(&dnsv1alpha1.DNSResolverContext{}, project).Watches(&dnsv1alpha1.DNSResolverAccessBinding{}, project).
 		WatchesRawSource(source.Channel(r.zoneQueue, zoneEvents{keys: zoneItself})).
+		WatchesRawSource(r.verdictSource(mgr.GetCache())).
 		Complete(r)
 }
 

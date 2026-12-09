@@ -2,5 +2,106 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>datum-cloud/.github:renovate-config"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Read the PowerDNS image tags in the agent manifest, which sets the images the core DNS pods run.",
+      "managerFilePatterns": ["config/agent/manager.yaml"],
+      "matchStrings": [
+        "image:\\s*(?<depName>powerdns/[^:\\s]+):(?<currentValue>\\d+\\.\\d+\\.\\d+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Read the PowerDNS image the LMDB integration test starts, which must match the agent manifest.",
+      "managerFilePatterns": ["internal/dns/pdns/pdns_integration_test.go"],
+      "matchStrings": [
+        "\"(?<depName>powerdns/[^:\"\\s]+):(?<currentValue>\\d+\\.\\d+\\.\\d+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\""
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Watch the PowerDNS release tags for a new Authoritative series. Each series ships as an image of its own, so the Docker tags of the image in use never show the next one. The update rewrites the image name and the tag together, and drops a digest pin that would still point at the old image.",
+      "managerFilePatterns": ["config/agent/manager.yaml", "internal/dns/pdns/pdns_integration_test.go"],
+      "matchStrings": [
+        "powerdns/pdns-auth-\\d+:(?<currentValue>\\d+\\.\\d+\\.\\d+)(?:@sha256:[a-f0-9]{64})?"
+      ],
+      "depNameTemplate": "powerdns/pdns-auth",
+      "packageNameTemplate": "PowerDNS/pdns",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^auth-(?<version>\\d+\\.\\d+\\.\\d+)$",
+      "autoReplaceStringTemplate": "powerdns/pdns-auth-{{{replace '^(\\d+)\\.(\\d+)\\..*$' '$1$2' newValue}}}:{{{newValue}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Watch the PowerDNS release tags for a new Recursor series, the same way as for Authoritative.",
+      "managerFilePatterns": ["config/agent/manager.yaml"],
+      "matchStrings": [
+        "powerdns/pdns-recursor-\\d+:(?<currentValue>\\d+\\.\\d+\\.\\d+)(?:@sha256:[a-f0-9]{64})?"
+      ],
+      "depNameTemplate": "powerdns/pdns-recursor",
+      "packageNameTemplate": "PowerDNS/pdns",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^rec-(?<version>\\d+\\.\\d+\\.\\d+)$",
+      "autoReplaceStringTemplate": "powerdns/pdns-recursor-{{{replace '^(\\d+)\\.(\\d+)\\..*$' '$1$2' newValue}}}:{{{newValue}}}"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Move the PowerDNS Authoritative and Recursor images in one pull request, so the agent manifest and the LMDB integration test always run the same Authoritative version.",
+      "matchPackageNames": ["powerdns/pdns-auth-*", "powerdns/pdns-recursor-*"],
+      "groupName": "PowerDNS",
+      "groupSlug": "powerdns"
+    },
+    {
+      "description": "Give Lightning Stream a pull request of its own. The shared CI and build tools group takes every custom regex dependency, and a Lightning Stream release on hold in the PowerDNS group would hold back a PowerDNS fix.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["powerdns/lightningstream"],
+      "groupName": "Lightning Stream",
+      "groupSlug": "lightningstream"
+    },
+    {
+      "description": "Keep minor updates of the PowerDNS images behind the dashboard, as for any other image. The shared CI and build tools rule would otherwise open them without approval and merge them.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["powerdns/**"],
+      "matchUpdateTypes": ["minor"],
+      "dependencyDashboardApproval": true,
+      "automerge": false
+    },
+    {
+      "description": "Open a patch of the PowerDNS Authoritative or Recursor image as soon as it is published, without the two-day hold or dashboard approval. PowerDNS ships security fixes as patch releases, and Renovate reads no advisory feed for Docker images, so the shared security exemption never applies to them.",
+      "matchPackageNames": ["powerdns/pdns-auth-*", "powerdns/pdns-recursor-*"],
+      "matchUpdateTypes": ["patch"],
+      "minimumReleaseAge": "0 days",
+      "dependencyDashboardApproval": false
+    },
+    {
+      "description": "Leave PowerDNS patches to the Docker tags, so the release tag watch never opens a second patch pull request.",
+      "matchDatasources": ["github-tags"],
+      "matchDepNames": ["powerdns/pdns-auth", "powerdns/pdns-recursor"],
+      "matchUpdateTypes": ["patch"],
+      "enabled": false
+    },
+    {
+      "description": "List a new PowerDNS Authoritative series on the dashboard and open it only when someone approves it, since a series move needs a person to read the upgrade notes. The agent manifest and the LMDB integration test move in the same pull request. The shared CI and build tools rule would otherwise open the move without approval and merge it.",
+      "matchDatasources": ["github-tags"],
+      "matchDepNames": ["powerdns/pdns-auth"],
+      "groupName": "PowerDNS Authoritative series",
+      "groupSlug": "powerdns-auth-series",
+      "dependencyDashboardApproval": true,
+      "automerge": false
+    },
+    {
+      "description": "Do the same for a new PowerDNS Recursor series, in a pull request of its own.",
+      "matchDatasources": ["github-tags"],
+      "matchDepNames": ["powerdns/pdns-recursor"],
+      "groupName": "PowerDNS Recursor series",
+      "groupSlug": "powerdns-recursor-series",
+      "dependencyDashboardApproval": true,
+      "automerge": false
+    }
   ]
 }

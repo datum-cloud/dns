@@ -6,7 +6,7 @@ import (
 	"context"
 	"fmt"
 
-	dnsv1 "go.miloapis.com/dns-operator/api/v1alpha1"
+	dnsv1 "go.miloapis.com/dns/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,7 +17,21 @@ const (
 	publicationStoreMarker     = "internal-dns-publication-store"
 	publicationStoreKubernetes = "kubernetes"
 	publicationStoreJetStream  = "jetstream"
+	// publicationStoreRegional is a JetStream store per region, each owned by
+	// that region's control plane. It is a store of its own because a control
+	// plane that publishes every region must not run beside regional ones.
+	publicationStoreRegional = "jetstream-regional"
 )
+
+func (c Config) publicationStoreName() string {
+	switch {
+	case len(c.Regions) > 0:
+		return publicationStoreRegional
+	case c.PublicationStore != nil:
+		return publicationStoreJetStream
+	}
+	return publicationStoreKubernetes
+}
 
 // claimPublicationStore refuses to start a control plane whose publication
 // store differs from the one the platform records as active. Leases live in
@@ -49,7 +63,11 @@ func claimPublicationStore(ctx context.Context, api client.Client, namespace, st
 	if err != nil {
 		return fmt.Errorf("read publication store marker: %w", err)
 	}
-	if active := marker.Data["store"]; active != store && switching {
+	if active := marker.Data["store"]; active == publicationStoreRegional && store != publicationStoreRegional {
+		// The shared writer would not release regional zone finalizers, and it
+		// would read regional buckets' zone records as its own.
+		return fmt.Errorf("publication stores are regional in ConfigMap %s/%s; returning to %q is not supported", namespace, publicationStoreMarker, store)
+	} else if active != store && switching {
 		base := marker.DeepCopy()
 		if marker.Data == nil {
 			marker.Data = map[string]string{}

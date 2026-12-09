@@ -23,14 +23,15 @@ import (
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 	mcsource "sigs.k8s.io/multicluster-runtime/pkg/source"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/display"
-	downstreamclient "go.miloapis.com/dns-operator/internal/downstreamclient"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/display"
+	downstreamclient "go.miloapis.com/dns/internal/downstreamclient"
 )
 
 type DNSRecordSetReplicator struct {
 	mgr              mcmanager.Manager
 	DownstreamClient client.Client
+	ZoneClaims       bool
 }
 
 const rsFinalizer = "dns.networking.miloapis.com/finalize-dnsrecordset"
@@ -138,6 +139,11 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 		return ctrl.Result{}, nil
 	}
 
+	if r.ZoneClaims && zoneRefused(&zone) {
+		lg.V(1).Info("referenced DNSZone is refused; skipping downstream programming", "dnsZone", zone.Name)
+		return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, nil
+	}
+
 	// Ensure OwnerReference to upstream DNSZone (same ns).
 	// We return early after setting OwnerReference to ensure we reconcile with
 	// the fresh object that has the updated owner metadata.
@@ -164,6 +170,13 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 		}
 		// Continue with downstream processing - don't return early
 	}
+	if err := checkDownstreamZone(ctx, r.DownstreamClient, strategy, &zone, r.ZoneClaims); errors.Is(err, errDownstreamTerminating) {
+		lg.V(1).Info("downstream DNSZone is terminating; skipping downstream programming", "dnsZone", zone.Name)
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	} else if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Ensure the downstream recordset object mirrors the upstream spec
 	operation, err := r.ensureDownstreamRecordSet(ctx, strategy, &upstream)
 	if errors.Is(err, errDownstreamTerminating) {

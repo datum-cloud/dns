@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"go.miloapis.com/dns-operator/internal/internaldns/model"
-	"go.miloapis.com/dns-operator/internal/internaldns/transport"
+	"go.miloapis.com/dns/internal/internaldns/model"
+	"go.miloapis.com/dns/internal/internaldns/transport"
 )
 
 type Mode string
@@ -25,10 +25,22 @@ const (
 	ModeCombined Mode = "combined"
 )
 
+// defaultPublicationAckRefresh is also the longest refresh: the control plane
+// renews a verified publication row only in the last five minutes of its
+// ten-minute lease, so two refreshes land in that window and one lost ack
+// cannot let the row lapse.
+const defaultPublicationAckRefresh = 2 * time.Minute
+
+// leaseRenewalAcks is how many publications renew the member lease each ACK
+// interval, so one the control plane ignores, such as a fence it has already
+// replaced, cannot let the lease lapse.
+const leaseRenewalAcks = 3
+
 type Config struct {
 	Region                    string                       `json:"region"`
 	Shard                     string                       `json:"shard"`
 	MemberID                  string                       `json:"memberID"`
+	MemberIDFrom              *MemberIDSource              `json:"memberIDFrom,omitempty"`
 	ReplicaID                 string                       `json:"replicaID,omitempty"`
 	StateDir                  string                       `json:"stateDir"`
 	Mode                      Mode                         `json:"mode"`
@@ -40,12 +52,14 @@ type Config struct {
 	AckInterval               time.Duration                `json:"ackInterval,omitempty"`
 	AckLease                  time.Duration                `json:"ackLease,omitempty"`
 	AckPublishTimeout         time.Duration                `json:"ackPublishTimeout,omitempty"`
+	PublicationAckRefresh     time.Duration                `json:"publicationAckRefresh,omitempty"`
 	MaxBindings               int                          `json:"maxBindings,omitempty"`
 	UnsafeAllowNoFailClosed   bool                         `json:"unsafeAllowNoFailClosed,omitempty"`
 	PublicationDNSProbe       PublicationDNSVerifierConfig `json:"publicationDNSProbe,omitempty"`
 	ResolverDNSProbe          DNSVerifierConfig            `json:"resolverDNSProbe,omitempty"`
 	ResolverVerifyConcurrency int                          `json:"resolverVerifyConcurrency,omitempty"`
 	UnsafeAllowNoDNSVerify    bool                         `json:"unsafeAllowNoDNSVerify,omitempty"`
+	HealthCheck               HealthCheckConfig            `json:"healthCheck,omitempty"`
 }
 
 func (c Config) Validate() error {
@@ -76,6 +90,19 @@ func (c Config) Validate() error {
 	}
 	if c.AckPublishTimeout < 0 || c.AckPublishTimeout > 2*time.Second {
 		return errors.New("ACK publish timeout must be between zero and two seconds")
+	}
+	if c.PublicationAckRefresh < 0 || c.PublicationAckRefresh > defaultPublicationAckRefresh {
+		return errors.New("publication ACK refresh must be between zero and two minutes")
+	}
+
+	if err := c.HealthCheck.validate(); err != nil {
+		return err
+	}
+	if c.HealthCheck != (HealthCheckConfig{}) && c.Render.Role != RenderNode && c.Render.Role != RenderCluster && c.Render.Role != RenderRegionalCoreDNS {
+		return fmt.Errorf("healthCheck requires a member that runs the serving role, not render role %q", c.Render.Role)
+	}
+	if c.HealthCheck.Address != "" && c.UnsafeAllowNoDNSVerify {
+		return errors.New("healthCheck.address requires live DNS verification")
 	}
 
 	if c.MaxBindings < 0 {
@@ -125,9 +152,11 @@ type Dependencies struct {
 	AckPublisher        transport.ExportPublisher
 	Runner              Runner
 	Verifier            Verifier
+	LocalServing        func(context.Context) error
 	Clock               func() time.Time
 	PublicationVerifier PublicationVerifier
 	OnError             func(error)
+	Heartbeat           func()
 }
 
 type ackPublishResult struct {
@@ -194,9 +223,15 @@ type Agent struct {
 	needsActivation       bool
 	lastServingAck        map[string]servingAckState
 	lastPublicationAck    map[string]time.Time
+	lastLeaseAck          time.Time
 	installedPublications map[string]installedPublication
 	verifiedPaths         map[string]string
 	verifiedRestarts      uint64
+	localServingRestarts  uint64
+	localServingAwaited   bool
+	localServingAnswered  bool
+	localServingExpired   bool
+	localServingWait      time.Duration
 	restoredAt            time.Time
 	bootstrapComplete     bool
 	bootstrapInProgress   bool
@@ -236,6 +271,9 @@ func NewAgent(c Config, d Dependencies) (*Agent, error) {
 	if d.Runner == nil {
 		d.Runner = ExecRunner{}
 	}
+	if d.Heartbeat == nil {
+		d.Heartbeat = func() {}
+	}
 	d.Runner = newSerialRunner(d.Runner)
 	d.AckPublisher = newBoundedAckPublisher(d.AckPublisher)
 	if (c.Mode == ModeResolver || c.Mode == ModeCombined) && c.Render.Role != RenderRegionalCoreDNS && d.Verifier == nil && !c.UnsafeAllowNoDNSVerify {
@@ -244,6 +282,14 @@ func NewAgent(c Config, d Dependencies) (*Agent, error) {
 			probeConfig.UseClusterAddress = true
 		}
 		d.Verifier = DNSVerifier{Config: probeConfig}
+		if d.LocalServing == nil {
+			render := c.Render
+			d.LocalServing = func(ctx context.Context) error {
+				ctx, cancel := context.WithTimeout(ctx, readinessDeadline)
+				defer cancel()
+				return probeLocalReadiness(ctx, render)
+			}
+		}
 	}
 	publicationVerifier := d.PublicationVerifier
 	if c.Mode == ModeCombined {
@@ -282,6 +328,7 @@ func (a *Agent) Start(ctx context.Context) error {
 	a.mu.Unlock()
 	for {
 		err := a.bootstrapAndStep(ctx)
+		a.deps.Heartbeat()
 		if err == nil {
 			break
 		}
@@ -309,11 +356,7 @@ func (a *Agent) Start(ctx context.Context) error {
 	if a.cfg.Mode == ModeResolver || a.cfg.Mode == ModeCombined {
 		start(a.deps.AckSource)
 	}
-	interval := a.cfg.ReconcileInterval
-	if interval <= 0 {
-		interval = time.Second
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(a.ReconcileInterval())
 	defer ticker.Stop()
 	for {
 		select {
@@ -327,16 +370,27 @@ func (a *Agent) Start(ctx context.Context) error {
 			if err := a.Step(ctx); err != nil {
 				a.report(err)
 			}
+			a.deps.Heartbeat()
 		}
 	}
 }
 
+func (a *Agent) ReconcileInterval() time.Duration {
+	if a.cfg.ReconcileInterval <= 0 {
+		return time.Second
+	}
+	return a.cfg.ReconcileInterval
+}
+
 func (a *Agent) failClosed(ctx context.Context) error {
 	a.needsActivation = true
+	// Readiness rejects the gating phase, and later saves drop the
+	// replaced approval before anything takes the lock again.
+	a.state.Withdrawing = nil
 	a.verifiedPaths = nil
 	gateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return errors.Join(a.tx.beginActivation(), a.tx.FailClosed(gateCtx), a.tx.abandonActivation())
+	return errors.Join(a.tx.beginGate(), a.tx.FailClosed(gateCtx), a.tx.abandonActivation())
 }
 
 func (a *Agent) bootstrapAndStep(ctx context.Context) error {
@@ -424,6 +478,11 @@ func (a *Agent) consume(ctx context.Context, source EventSource) error {
 				return ctx.Err()
 			}
 			a.report(err)
+			// A deleted durable never comes back on this handle; returning lets
+			// the transport reconnect and recreate it.
+			if errors.Is(err, transport.ErrConsumerGone) {
+				return err
+			}
 			if !waitRetry(ctx, retry) {
 				return ctx.Err()
 			}
@@ -549,8 +608,10 @@ func (a *Agent) applyServingSnapshot(ctx context.Context, snapshot model.Serving
 		a.state.BindingFences = bindingFences
 		a.state.ServingFence = fence{snapshot.ConfigurationEpoch, snapshot.ConfigurationRevision}
 		a.state.Snapshot = &snapshot
-		if !a.canRetainActive() {
-			a.state.Active = nil
+		// Reconciliation withdraws the approval when it installs. Without
+		// it, withdraw now; restart never retains it either way.
+		if !a.canRetainActive() && (a.bootstrapInProgress || a.cfg.NodeAuthoritative && !a.bootstrapComplete) {
+			a.withdrawApproval()
 		}
 		if err := a.store.Save(a.state); err != nil {
 			_ = a.failClosed(ctx)
@@ -625,7 +686,9 @@ func (a *Agent) handleManifest(ctx context.Context, env model.Envelope) error {
 			return errors.New("conflicting publication manifest at the same epoch and revision")
 		}
 		if err := a.verifyPublication(ctx, old); err != nil {
-			_ = a.emitAck(ctx, model.KindPublicationManifest, m.ZoneUID, m.WriterEpoch, m.Revision, model.AckRejected, err.Error())
+			if !a.cfg.NodeAuthoritative {
+				_ = a.emitAck(ctx, model.KindPublicationManifest, m.ZoneUID, m.WriterEpoch, m.Revision, model.AckRejected, err.Error())
+			}
 			return err
 		}
 		return a.emitVerifiedPublicationAck(ctx, m.ZoneUID, m.WriterEpoch, m.Revision)
@@ -750,14 +813,8 @@ func (a *Agent) handleAck(ctx context.Context, env model.Envelope) error {
 	if a.state.Snapshot == nil {
 		return nil
 	}
-	known := false
-	for _, m := range a.state.Snapshot.Members {
-		if m.MemberID == ack.MemberID && m.ReplicaID == ack.ReplicaID {
-			known = true
-			break
-		}
-	}
-	if !known {
+	member, known := model.LookupMember(a.state.Snapshot.Members, a.state.Snapshot.MemberPatterns, ack.MemberID)
+	if !known || member.ReplicaID != ack.ReplicaID {
 		a.report(fmt.Errorf("drop ack from unknown member %q replica %q", ack.MemberID, ack.ReplicaID))
 		return nil
 	}
@@ -804,17 +861,17 @@ func (a *Agent) handleAck(ctx context.Context, env model.Envelope) error {
 	if comparison < 0 || (comparison == 0 && !ack.ObservedAt.After(old.ObservedAt)) {
 		return nil
 	}
-	sameFence := ack.Epoch == old.Fence.Epoch && ack.Revision == old.Fence.Revision
-	if comparison > 0 || (sameFence && ack.ValidUntil.After(old.ValidUntil)) {
-		a.state.Acks[ack.ResourceUID][key] = replicaAck{Fence: fence{ack.Epoch, ack.Revision}, ValidUntil: ack.ValidUntil, ObservedAt: ack.ObservedAt}
-		// A lease refresh at the same fence changes nothing that readiness reads
-		// after a restart, and the next refresh renews it, so only a new fence or
-		// a cleared rejection rewrites the checkpoint.
-		if !sameFence || old.Rejected || old.ObservedAt.IsZero() {
-			if err := a.store.Save(a.state); err != nil {
-				return err
-			}
-		}
+	if comparison == 0 && !ack.ValidUntil.After(old.ValidUntil) {
+		return nil
+	}
+	a.state.Acks[ack.ResourceUID][key] = replicaAck{Fence: fence{ack.Epoch, ack.Revision}, ValidUntil: ack.ValidUntil, ObservedAt: ack.ObservedAt}
+	// Readiness does not read the lease, so a same-fence refresh has nothing
+	// to persist or render.
+	if comparison == 0 && !old.Rejected && !old.ObservedAt.IsZero() {
+		return nil
+	}
+	if err := a.store.Save(a.state); err != nil {
+		return err
 	}
 	if err := a.reconcile(ctx); err != nil {
 		return err
@@ -837,6 +894,9 @@ func (a *Agent) Step(ctx context.Context) error {
 	}
 	if a.state.Snapshot == nil {
 		return errors.New("no verified serving configuration is available")
+	}
+	if err := a.retireTombstones(a.deps.Clock()); err != nil {
+		a.report(fmt.Errorf("retire withdrawn publications: %w", err))
 	}
 	if a.cfg.Mode == ModeResolver {
 		if err := a.retryPendingPublications(ctx); err != nil {
@@ -946,7 +1006,15 @@ func (a *Agent) reconcileDesired(ctx context.Context, retained []byte) error {
 	hash := hashFiles(rendered.Files)
 	if hash != a.state.RenderedHash || a.needsActivation {
 		if !a.canRetainActive() {
-			a.state.Active = nil
+			// Own the activation before readiness can see a new withdrawal.
+			// Without an approval to replace, persist that first instead, so
+			// a replaced approval left by a gated run is never served.
+			if a.state.Active != nil {
+				if err := a.tx.beginActivation(); err != nil {
+					return err
+				}
+			}
+			a.withdrawApproval()
 			if err := a.store.Save(a.state); err != nil {
 				return err
 			}
@@ -968,6 +1036,13 @@ func (a *Agent) reconcileDesired(ctx context.Context, retained []byte) error {
 			return err
 		}
 		a.needsActivation = false
+	} else if a.state.Active != nil && !a.canRetainActive() {
+		// Nothing to install, so nothing serves from the replaced approval
+		// under a lock; drop it as before.
+		a.withdrawApproval()
+		if err := a.store.Save(a.state); err != nil {
+			return err
+		}
 	}
 	if a.cfg.Mode == ModeCombined {
 		installed := map[string]installedPublication{}
@@ -977,6 +1052,7 @@ func (a *Agent) reconcileDesired(ctx context.Context, retained []byte) error {
 		a.installedPublications = installed
 		for _, p := range a.state.Publications {
 			if p.Verified && !p.Manifest.Tombstone && len(a.publicationViews(p)) > 0 {
+				a.awaitLocalServing(ctx)
 				if err := a.verifyPublication(ctx, p); err != nil {
 					_ = a.failClosed(ctx)
 					a.needsActivation = true
@@ -1082,6 +1158,7 @@ func (a *Agent) verifyResolverBindings(ctx context.Context, bindings []model.Bin
 	if len(eligible) == 0 {
 		return false
 	}
+	a.awaitLocalServing(ctx)
 
 	timeout := a.cfg.ResolverDNSProbe.Timeout
 	if timeout <= 0 {
@@ -1133,6 +1210,7 @@ func (a *Agent) verifyResolverBindings(ctx context.Context, bindings []model.Bin
 				a.report(fmt.Errorf("verify resolver binding %s after %s: %w", result.bindingUID, result.duration.Round(time.Millisecond), result.err))
 				delete(active, result.bindingUID)
 				probeFailed = true
+				a.recheckLocalServing()
 			} else {
 				a.verifiedPaths[result.bindingUID] = identities[result.bindingUID]
 			}
@@ -1142,6 +1220,7 @@ func (a *Agent) verifyResolverBindings(ctx context.Context, bindings []model.Bin
 				a.report(fmt.Errorf("verify resolver binding %s within shared %s batch deadline: %w", bindingUID, timeout, probeCtx.Err()))
 				delete(active, bindingUID)
 			}
+			a.recheckLocalServing()
 			return true
 		}
 	}
@@ -1373,6 +1452,9 @@ func (a *Agent) emitServingAck(ctx context.Context, b model.Binding, phase model
 	return nil
 }
 
+// heartbeatPublications re-acknowledges each publication every publication
+// refresh, and between refreshes renews this member's lease with a few
+// verified acknowledgements per ACK interval instead of one per publication.
 func (a *Agent) heartbeatPublications(ctx context.Context) error {
 	if a.cfg.NodeAuthoritative {
 		return nil
@@ -1382,34 +1464,82 @@ func (a *Agent) heartbeatPublications(ctx context.Context) error {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
+	refresh := a.cfg.PublicationAckRefresh
+	if refresh <= 0 {
+		refresh = defaultPublicationAckRefresh
+	}
 	type duePublication struct {
-		uid string
-		p   publicationState
+		uid  string
+		p    publicationState
+		last time.Time
 	}
-	var due []duePublication
+	var due, renewals []duePublication
 	for uid, p := range a.state.Publications {
-		if !p.Verified || (!p.Manifest.Tombstone && len(a.publicationViews(p)) == 0) {
+		if !p.Verified || p.Retired || (!p.Manifest.Tombstone && len(a.publicationViews(p)) == 0) {
 			continue
 		}
-		if last := a.lastPublicationAck[uid]; !last.IsZero() && now.Sub(last) < interval {
-			continue
+		last := a.lastPublicationAck[uid]
+		if last.IsZero() || now.Sub(last) >= refresh {
+			due = append(due, duePublication{uid: uid, p: p, last: last})
+		} else {
+			renewals = append(renewals, duePublication{uid: uid, p: p, last: last})
 		}
-		if err := a.verifyPublication(ctx, p); err != nil {
-			_ = a.emitAck(ctx, model.KindPublicationManifest, uid, p.Fence.Epoch, p.Fence.Revision, model.AckRejected, err.Error())
-			return fmt.Errorf("reverify publication %s before ACK renewal: %w", uid, err)
-		}
-		due = append(due, duePublication{uid: uid, p: p})
 	}
-	// Publish acknowledgements within a bounded budget after local DNS verification.
-	for _, publication := range due {
-		p := publication.p
-		if err := a.emitAck(ctx, model.KindPublicationManifest, publication.uid, p.Fence.Epoch, p.Fence.Revision, model.AckVerified, ""); err != nil {
-			a.report(fmt.Errorf("publish verified publication ACK %s: %w", publication.uid, err))
+	hasLive := false
+	for _, d := range append(due[:len(due):len(due)], renewals...) {
+		if !d.p.Manifest.Tombstone {
+			hasLive = true
 			break
 		}
-		a.lastPublicationAck[publication.uid] = now
 	}
-	return nil
+	leaseDue := a.lastLeaseAck.IsZero() || now.Sub(a.lastLeaseAck) >= interval
+	var failed error
+	renewed := 0
+	ack := func(publication duePublication) bool {
+		p := publication.p
+		if err := a.verifyPublication(ctx, p); err != nil {
+			_ = a.emitAck(ctx, model.KindPublicationManifest, publication.uid, p.Fence.Epoch, p.Fence.Revision, model.AckRejected, err.Error())
+			failed = errors.Join(failed, fmt.Errorf("reverify publication %s before ACK renewal: %w", publication.uid, err))
+			return true
+		}
+		if err := a.emitAck(ctx, model.KindPublicationManifest, publication.uid, p.Fence.Epoch, p.Fence.Revision, model.AckVerified, ""); err != nil {
+			a.report(fmt.Errorf("publish verified publication ACK %s: %w", publication.uid, err))
+			return false
+		}
+		a.lastPublicationAck[publication.uid] = now
+		if !hasLive || !p.Manifest.Tombstone {
+			a.lastLeaseAck = now
+			renewed++
+		}
+		return true
+	}
+	sort.Slice(due, func(i, j int) bool { return due[i].uid < due[j].uid })
+	for _, publication := range due {
+		if !ack(publication) {
+			return failed
+		}
+	}
+	if !leaseDue || renewed >= leaseRenewalAcks {
+		return failed
+	}
+	sort.Slice(renewals, func(i, j int) bool {
+		if !renewals[i].last.Equal(renewals[j].last) {
+			return renewals[i].last.Before(renewals[j].last)
+		}
+		return renewals[i].uid < renewals[j].uid
+	})
+	for _, publication := range renewals {
+		if renewed >= leaseRenewalAcks {
+			break
+		}
+		if hasLive && publication.p.Manifest.Tombstone {
+			continue
+		}
+		if !ack(publication) {
+			break
+		}
+	}
+	return failed
 }
 
 func hashFiles(files map[string][]byte) string {

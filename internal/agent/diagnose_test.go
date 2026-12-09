@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	sharedutil "go.miloapis.com/dns-operator/internal/dns/util"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	sharedutil "go.miloapis.com/dns/internal/dns/util"
 )
 
 func TestDiagnoseZone(t *testing.T) {
@@ -42,9 +42,9 @@ func TestDiagnoseZone(t *testing.T) {
 		},
 		"platform fault": {
 			zone: zone("example.com",
-				cond(sharedutil.CondAccepted, "False", sharedutil.ReasonDNSZoneInUse, "already claimed")),
+				cond(sharedutil.CondAccepted, "False", sharedutil.ReasonClaimSetFull, "claim set full")),
 			wantHealthy:       false,
-			wantReason:        sharedutil.ReasonDNSZoneInUse,
+			wantReason:        sharedutil.ReasonClaimSetFull,
 			wantActionability: ActionabilityPlatform,
 		},
 	}

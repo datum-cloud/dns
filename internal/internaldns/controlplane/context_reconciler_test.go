@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	dnsv1alpha1 "go.miloapis.com/dns-operator/api/v1alpha1"
-	"go.miloapis.com/dns-operator/internal/internaldns/model"
+	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
+	"go.miloapis.com/dns/internal/internaldns/model"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -59,6 +59,22 @@ func (testAllocator) ClaimDestination(context.Context, types.UID, types.UID, str
 
 func (testAllocator) ReleaseDestinations(context.Context, types.UID, map[string]bool) error {
 	return nil
+}
+
+func (testAllocator) Reclaim(_ context.Context, _, _ types.UID, _, address string) (string, error) {
+	return address, nil
+}
+
+func (testAllocator) ValidateRegional(string, string) error {
+	return nil
+}
+
+func (testAllocator) ClaimRegional(context.Context, types.UID, types.UID, string, string) error {
+	return nil
+}
+
+func (testAllocator) RegionalClaimedByOther(context.Context, types.UID, types.UID, string, string) (bool, error) {
+	return false, nil
 }
 
 func TestContextAccessPersistsUntilExplicitWithdrawal(t *testing.T) {

@@ -26,14 +26,25 @@ test/internaldns/kubernetes/reset.sh
 
 test -x bin/kustomize || { echo "bin/kustomize is missing; run: task tools:kustomize" >&2; exit 1; }
 bin/kustomize build config/crd > "$work/crds.yaml"
-for file in platform project-a project-b; do
-  kubectl --kubeconfig "$work/$file.kubeconfig" apply --server-side -f "$work/crds.yaml"
-done
+if [[ ${DNS_E2E_SHARED_PREREQUISITES:-0} != 1 ]]; then
+  for file in platform project-a project-b; do
+    kubectl --kubeconfig "$work/$file.kubeconfig" apply --server-side -f "$work/crds.yaml"
+  done
+fi
 
-docker build -f test/internaldns/kubernetes/Dockerfile \
-  --iidfile "$work/image.id" -t internal-dns-kubernetes:e2e .
+if [[ ${DNS_E2E_PREBUILT_IMAGES:-0} == 1 ]]; then
+  docker image inspect internal-dns-kubernetes:e2e --format '{{.Id}}' > "$work/image.id"
+else
+  docker build -f test/internaldns/kubernetes/Dockerfile \
+    --iidfile "$work/image.id" -t internal-dns-kubernetes:e2e .
+fi
+render=(go run ./test/internaldns/kubernetes/render)
+if [[ ${DNS_E2E_PREBUILT_IMAGES:-0} == 1 ]]; then
+  test -x bin/dns-e2e-render
+  render=(bin/dns-e2e-render)
+fi
 kind load docker-image internal-dns-kubernetes:e2e --name dns-control
-go run ./test/internaldns/kubernetes/render --phase bootstrap --out "$work"
+"${render[@]}" --phase bootstrap --out "$work"
 "${platform[@]}" apply -f "$work/platform-bootstrap.json"
 for project in project-a project-b; do
   kubectl --kubeconfig "$work/$project.kubeconfig" apply -f "$work/$project-bootstrap.json"
@@ -44,11 +55,14 @@ done
 for pod in internal-dns-node internal-dns-regional-front internal-dns-regional-coredns-0 internal-dns-regional-coredns-1 internal-dns-probe; do
   "${platform[@]}" -n internal-dns-system wait --for=jsonpath='{.status.podIPs}' "pod/$pod" --timeout=180s
 done
-go run ./test/internaldns/kubernetes/render --phase configure --out "$work" \
+"${render[@]}" --phase configure --out "$work" \
   --platform "$work/platform.kubeconfig" \
   --source-a "$work/project-a.kubeconfig" --source-b "$work/project-b.kubeconfig" \
   --source-a-internal "$work/project-a-internal.kubeconfig" --source-b-internal "$work/project-b-internal.kubeconfig"
 "${platform[@]}" apply -f "$work/platform-configure.json"
+front=internal-dns-regional-front
+version=$("${platform[@]}" -n internal-dns-system get configmap "$front-config" -o jsonpath='{.metadata.resourceVersion}')
+"${platform[@]}" -n internal-dns-system annotate "pod/$front" "internal-dns.datum.net/config-version=$version" --overwrite
 "${platform[@]}" -n internal-dns-system wait pod/internal-dns-network-fixture --for=jsonpath='{.status.phase}'=Succeeded --timeout=60s
 "${platform[@]}" -n internal-dns-system rollout status statefulset/internal-dns-nats --timeout=180s
 for controller in control-a control-b; do
@@ -70,6 +84,9 @@ done
 
 evidence="$root/test/internaldns/results/kubernetes-artifacts"
 mkdir -p "$evidence"
+for pod in internal-dns-node internal-dns-regional-front; do
+  "${platform[@]}" -n internal-dns-system logs "$pod" -c dnsdist-config --timestamps > "$evidence/$pod-config-init.log"
+done
 cp "$work/crds.yaml" "$evidence/crds.yaml"
 cp "$work/environment.json" "$evidence/environment.json"
 cp "$work/image.id" "$evidence/image.id"

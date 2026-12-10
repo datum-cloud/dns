@@ -165,9 +165,6 @@ func broken() zoneOption {
 	}
 }
 
-// rejected marks the zone Accepted=False, the state admission control puts a
-// zone into when its domain is already claimed. It is terminal: the object
-// exists and will never program.
 func rejected() zoneOption {
 	return func(z *dnsv1alpha1.DNSZone) {
 		z.Status.Nameservers = nil

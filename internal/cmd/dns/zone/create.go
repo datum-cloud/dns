@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -127,7 +128,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 		opts = append(opts, client.DryRunAll)
 	}
 	if err := c.Create(ctx, z, opts...); err != nil {
-		return createError(err, domain, class)
+		return createError(err, z.Name, class)
 	}
 
 	out := cmd.OutOrStdout()
@@ -155,10 +156,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// checkDomainFree fails early when the project already has a zone for this
-// domain. The generated object name would not collide, so the API server would
-// happily create a second zone that then loses the race for the domain and
-// parks on Accepted=False/DNSZoneInUse forever.
+// checkDomainFree is needed because generated object names never collide.
 func checkDomainFree(ctx context.Context, c client.Client, project, domain string) error {
 	var list dnsv1alpha1.DNSZoneList
 	if err := c.List(ctx, &list, client.InNamespace(util.ResourceNamespace)); err != nil {
@@ -205,16 +203,16 @@ func checkClassExists(ctx context.Context, c client.Client, class string) error 
 }
 
 // createError maps a rejected create into the plugin's error vocabulary.
-func createError(err error, domain, class string) error {
+func createError(err error, name, class string) error {
 	ce := util.ClassifyError(fmt.Errorf("creating zone: %w", err))
-	switch ce.Code() {
-	case util.ExitConflict:
+	switch {
+	case apierrors.IsAlreadyExists(err):
 		return util.NewCLIError(util.ExitConflict,
-			fmt.Sprintf("the domain %q is already claimed", domain)).
-			WithFix("a domain can belong to one zone at a time, and the claim does not\n" +
-				"       clear itself — delete the zone that holds it, then create this one.").
+			fmt.Sprintf("a zone object named %q already exists in this project", name)).
+			WithFix("nothing was created. The object name is generated, so run the command again\n" +
+				"       to pick a new one.").
 			WithCause(err)
-	case util.ExitNotFound:
+	case ce.Code() == util.ExitNotFound:
 		return util.NewCLIError(util.ExitNotFound, fmt.Sprintf("zone class %q not found", class)).
 			WithFix("list the available classes:\n       datumctl get dnszoneclasses").
 			WithCause(err)
@@ -232,10 +230,7 @@ const pollFailureTolerance = 3
 // A zone without nameservers cannot be delegated, so returning before they
 // exist hands the user a command they have to run again to learn anything.
 //
-// Every failure exit from here shares one fact: the zone was created. The wait
-// happens strictly after a successful Create, so no error from this function
-// may suggest re-running the command — that advice fails with "already
-// claimed" and leaves the user believing the zone does not exist.
+// Create already succeeded, so no error from here may suggest re-running it.
 func waitForNameservers(ctx context.Context, c client.Client, name, domain string, timeout time.Duration, progress io.Writer) ([]string, error) {
 	if timeout <= 0 {
 		timeout = defaultWaitTime
@@ -245,6 +240,7 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 	var assigned []string
 	var rejected error
 	var rejectedReason string
+	var rejectedMessage string
 	var lastErr error
 	consecutive := 0
 
@@ -273,6 +269,7 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 				rejected = util.NewCLIError(util.ExitInvalid,
 					fmt.Sprintf("the zone was rejected: %s", accepted.Message))
 				rejectedReason = accepted.Reason
+				rejectedMessage = accepted.Message
 				return false, rejected
 			}
 
@@ -290,16 +287,18 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 	switch {
 	case rejected != nil && rejectedReason == util.ReasonDNSZoneInUse:
 		return nil, util.NewCLIError(util.ExitInvalid, rejected.Error()).
-			WithFix("another zone holds this domain. If that zone is yours, delete it. This zone can\n" +
-				"       start serving once the other zone is gone and any reservation of its name\n" +
-				"       expires; " + checkOnIt + "\n" +
+			WithFix(strings.Join(zoneInUseAdvice(rejectedMessage), "\n       ") + "\n       " + checkOnIt + "\n" +
 				"       To give up on it, remove it with:\n" +
 				"       datumctl dns zone delete " + domain).
 			WithCause(rejected)
+	case rejected != nil && rejectedReason == util.ReasonPendingDomainVerification:
+		return nil, util.NewCLIError(util.ExitInvalid,
+			fmt.Sprintf("the zone is waiting for domain verification: %s", rejectedMessage)).
+			WithFix("this platform verifies a domain before serving its zone, and the zone starts\n" +
+				"       serving on its own once the domain verifies. The domain's Domain resource\n" +
+				"       says how to verify it; " + checkOnIt).
+			WithCause(rejected)
 	case rejected != nil:
-		// DNSZoneInUse and its siblings are terminal: the object was created,
-		// is parked on Accepted=False, and will stay there. The user now owns
-		// a dead object and needs to be told how to be rid of it.
 		return nil, util.NewCLIError(util.ExitInvalid, rejected.Error()).
 			WithFix("the zone object was created and will stay in this state — remove it with:\n" +
 				"       datumctl dns zone delete " + domain).
@@ -313,6 +312,27 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 		return nil, util.NewCLIError(ce.Code(), ce.Error()).WithFix(checkOnIt).WithCause(firstNonNil(lastErr, err))
 	}
 	return assigned, nil
+}
+
+const genericInUseMessage = "DNSZone claimed by another resource"
+
+func zoneInUseAdvice(message string) []string {
+	if message == genericInUseMessage {
+		return []string{
+			"Another zone holds this domain. If it is in this or another of your projects,",
+			"keep the one already serving: deleting a serving zone takes its domain offline.",
+			"This zone may not clear on its own. Wait a few minutes after the other zone is",
+			"gone, and if it has not recovered, delete this zone and create it again.",
+		}
+	}
+	return []string{
+		"Another zone holds this domain, or a parent or child of it. If it is in this or",
+		"another of your projects, keep the one already serving: deleting a serving zone",
+		"takes its domain offline, and its name stays reserved to that zone's project",
+		"for a while. This zone is retried automatically and starts serving once the name",
+		"is free. If it has not recovered a few minutes after that, delete this zone and",
+		"create it again.",
+	}
 }
 
 func firstNonNil(errs ...error) error {

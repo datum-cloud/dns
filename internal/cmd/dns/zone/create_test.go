@@ -280,8 +280,99 @@ func TestCreateWaitStopsOnRejection(t *testing.T) {
 	if !asCLIError(err, &ce) {
 		t.Fatalf("error is not a CLIError: %v", err)
 	}
-	if !strings.Contains(ce.Fix(), "start serving once the other zone is gone") {
-		t.Errorf("fix = %q, want it to say the zone can still serve", ce.Fix())
+	if !strings.Contains(ce.Fix(), "may not clear on its own") {
+		t.Errorf("fix = %q, want it to say a zone with this message may not clear on its own", ce.Fix())
+	}
+}
+
+func createRefusedWith(t *testing.T, reason, message string) *util.CLIError {
+	t.Helper()
+	fixedSuffix(t)
+	fastPolling(t)
+
+	c := newFakeClientWith(t, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := cl.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if z, isZone := obj.(*dnsv1alpha1.DNSZone); isZone {
+				z.Status.Conditions = []metav1.Condition{{
+					Type:               util.CondAccepted,
+					Status:             metav1.ConditionFalse,
+					Reason:             reason,
+					Message:            message,
+					LastTransitionTime: metav1.Now(),
+				}}
+			}
+			return nil
+		},
+	}, zoneClass(DefaultZoneClass))
+	h := newHarness(t, c)
+
+	err := h.run("zone", "create", "example.com", "--timeout", "5s")
+	if err == nil {
+		t.Fatal("expected the refusal to surface")
+	}
+	var ce *util.CLIError
+	if !asCLIError(err, &ce) {
+		t.Fatalf("error is not a CLIError: %v", err)
+	}
+	return ce
+}
+
+func TestCreateWaitInUseAdviceFollowsTheMessage(t *testing.T) {
+	tests := map[string]struct {
+		message string
+		want    []string
+		notWant []string
+	}{
+		"retried": {
+			message: "example.com, a parent of shop.example.com, is claimed by another project.",
+			want: []string{
+				"retried automatically",
+				"deleting a serving zone\n       takes its domain offline",
+				"If it has not recovered a few minutes after that, delete this zone",
+			},
+			notWant: []string{"may not clear on its own"},
+		},
+		"may not clear": {
+			message: "DNSZone claimed by another resource",
+			want: []string{
+				"This zone may not clear on its own",
+				"if it has not recovered, delete this zone and create it again",
+				"deleting a serving zone takes its domain offline",
+			},
+			notWant: []string{"retried automatically"},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			ce := createRefusedWith(t, util.ReasonDNSZoneInUse, tt.message)
+			for _, s := range tt.want {
+				if !strings.Contains(ce.Fix(), s) {
+					t.Errorf("fix = %q, want %q", ce.Fix(), s)
+				}
+			}
+			for _, s := range tt.notWant {
+				if strings.Contains(ce.Fix(), s) {
+					t.Errorf("fix = %q, want no %q", ce.Fix(), s)
+				}
+			}
+		})
+	}
+}
+
+func TestCreateWaitPendingVerificationSaysItClears(t *testing.T) {
+	ce := createRefusedWith(t, util.ReasonPendingDomainVerification,
+		"Waiting for domain ownership verification before provisioning DNS")
+	if strings.Contains(ce.Error(), "rejected") {
+		t.Errorf("error = %q, want it not to call a zone waiting on verification rejected", ce.Error())
+	}
+	if strings.Contains(ce.Fix(), "will stay in this state") {
+		t.Errorf("fix = %q, want it not to call the wait permanent", ce.Fix())
+	}
+	if !strings.Contains(ce.Fix(), "starts\n       serving on its own once the domain verifies") {
+		t.Errorf("fix = %q, want it to say the zone serves once the domain verifies", ce.Fix())
 	}
 }
 
@@ -388,7 +479,38 @@ func TestCreateSurfacesAdmissionRejection(t *testing.T) {
 	}
 }
 
-func TestCreateConflictExplainsTheClaim(t *testing.T) {
+func TestCreateNameClashSaysToRetry(t *testing.T) {
+	fixedSuffix(t)
+
+	c := newFakeClientWith(t, interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+			return apierrors.NewAlreadyExists(
+				schema.GroupResource{Group: dnsv1alpha1.GroupVersion.Group, Resource: "dnszones"},
+				obj.GetName())
+		},
+	}, zoneClass(DefaultZoneClass))
+	h := newHarness(t, c)
+
+	err := h.run("zone", "create", "example.com", "--no-wait")
+	if err == nil {
+		t.Fatal("expected a conflict error")
+	}
+	assertExitCode(t, err, util.ExitConflict)
+
+	var ce *util.CLIError
+	if !asCLIError(err, &ce) {
+		t.Fatalf("error is not a CLIError: %v", err)
+	}
+	if !strings.Contains(ce.Error(), `a zone object named "example-com-`) {
+		t.Errorf("error = %q, want it to name the clashing object", ce.Error())
+	}
+	if !strings.Contains(ce.Fix(), "run the command again") {
+		t.Errorf("fix = %q, want it to say a retry picks a new name", ce.Fix())
+	}
+	assertNoClaimWording(t, ce)
+}
+
+func TestCreateConflictPassesTheServerMessageThrough(t *testing.T) {
 	fixedSuffix(t)
 
 	c := newFakeClientWith(t, interceptor.Funcs{
@@ -410,9 +532,18 @@ func TestCreateConflictExplainsTheClaim(t *testing.T) {
 	if !asCLIError(err, &ce) {
 		t.Fatalf("error is not a CLIError: %v", err)
 	}
-	// The claim is not self-healing, so the fix has to say what to do.
-	if !strings.Contains(ce.Fix(), "delete the zone that holds it") {
-		t.Errorf("fix = %q, want it to explain the claim does not clear itself", ce.Fix())
+	if !strings.Contains(ce.Error(), errStub{}.Error()) {
+		t.Errorf("error = %q, want the server's own message", ce.Error())
+	}
+	assertNoClaimWording(t, ce)
+}
+
+func assertNoClaimWording(t *testing.T, ce *util.CLIError) {
+	t.Helper()
+	for _, s := range []string{"is already claimed", "clear itself", "delete the zone that holds it"} {
+		if strings.Contains(ce.Error()+ce.Fix(), s) {
+			t.Errorf("error %q, fix %q: a create conflict is not a domain claim, want no %q", ce.Error(), ce.Fix(), s)
+		}
 	}
 }
 
@@ -461,9 +592,6 @@ func TestCreateWaitGivesUpWithAdviceThatWorks(t *testing.T) {
 	fixedSuffix(t)
 	fastPolling(t)
 
-	// Persistent failure. The zone exists — Create already succeeded — so no
-	// message here may suggest re-running the command, which would fail with
-	// "already claimed".
 	c := newFakeClientWith(t, flakyGet(100), zoneClass(DefaultZoneClass))
 	h := newHarness(t, c)
 
@@ -522,9 +650,6 @@ func TestCreateRejectionExplainsTheDeadObject(t *testing.T) {
 	if !asCLIError(err, &ce) {
 		t.Fatalf("error is not a CLIError: %v", err)
 	}
-	// The object was created and is parked on Accepted=False forever. Saying
-	// only "rejected" leaves the user owning a dead object they do not know is
-	// there.
 	if !strings.Contains(ce.Fix(), "datumctl dns zone delete example.com") {
 		t.Errorf("fix = %q, want it to say how to remove the parked zone", ce.Fix())
 	}

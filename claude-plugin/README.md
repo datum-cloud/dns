@@ -25,7 +25,8 @@ claude plugin install datum-dns@datum-claude-code-plugins
 | Skill | Use it when |
 |---|---|
 | `zone-not-resolving` | A domain isn't resolving and you don't know why. Start here. |
-| `domain-verification` | A zone reports `PendingDomainVerification`. |
+| `zone-in-use` | A zone reports `DNSZoneInUse` because another zone holds its name. |
+| `domain-verification` | The platform still requires verification and a zone reports `PendingDomainVerification`. |
 | `delegation-check` | You want to know whether your registrar points at Datum. |
 | `record-not-programmed` | One record isn't live. |
 | `record-not-owner` | A record reports `NotOwner`. |

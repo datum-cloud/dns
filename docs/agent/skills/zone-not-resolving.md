@@ -9,25 +9,26 @@ caused.
 
 ## Procedure
 
-1. Call `dns_zones_get` for the zone. Check whether it reports
-   PendingDomainVerification. If it does, stop here: nothing else here
-   is provisioned until its domain is verified. Load the
-   `domain-verification` skill and hand that off — verification happens
-   on a different object than the one you're looking at. A zone that
-   doesn't report that reason isn't waiting on verification, even if
-   its Domain is unverified.
+1. Call `dns_zones_get` for the zone and check its Accepted condition.
+   If it's True, go to step 2. If it's False, the zone isn't served, and
+   nothing about records or delegation matters until it's accepted.
+   Branch on the reason:
+   - DNSZoneInUse: another zone holds this zone's name, a parent, or a
+     child. Load the `zone-in-use` skill and hand that off.
+   - PendingDomainVerification: this platform still requires domain
+     verification before it serves a zone. Load the
+     `domain-verification` skill and hand that off. A zone that doesn't
+     report this reason isn't waiting on verification, even if its
+     Domain is unverified.
+   - Any other reason: the message names why. Call `dns_zone_diagnose`
+     and follow its root cause and next steps.
 
-2. Check the zone's Accepted condition. If it's False, the zone was
-   rejected outright and never reached programming. The message names
-   why. This is the end of the triage: nothing about records or
-   delegation matters until the zone itself is accepted.
-
-3. Check the zone's Programmed condition. If it isn't True yet, call
+2. Check the zone's Programmed condition. If it isn't True yet, call
    `dns_zone_diagnose` and follow its root cause and next steps. Do not
    move on to delegation until this is resolved — a zone that isn't
    programmed has no live records to delegate to in the first place.
 
-4. Only after Accepted and Programmed are both True does the question
+3. Only after Accepted and Programmed are both True does the question
    become delegation. Check `dns_zones_get`'s delegation state:
    - Complete: nameservers match. Before anything else, rule out
      DNSSEC: if the domain recently moved to Datum and fails from some
@@ -54,17 +55,18 @@ caused.
      escalating as its own finding, not the same finding as
      Incomplete.
 
-5. Only after all four of the above check out clean does the question
+4. Only after all three of the above check out clean does the question
    become "is this specific record correct." Move to
    `record-not-programmed`.
 
 ## Do not
 
-- Do not tell a customer to fix delegation while their zone reports
-  PendingDomainVerification or before their zone is programmed. The order in this skill exists
-  because each earlier gate blocks everything after it; skipping ahead
-  produces advice that describes a problem the customer doesn't have
-  yet.
+- Do not tell a customer to fix delegation before their zone is
+  accepted and programmed. The order in this skill exists because each
+  earlier gate blocks everything after it; skipping ahead produces
+  advice that describes a problem the customer doesn't have yet. The
+  one exception is PendingDomainVerification, where delegation is one
+  way to verify; `domain-verification` covers when to suggest it.
 - Do not treat Unknown delegation as evidence of a problem. It is the
   honest answer when nothing has looked yet.
 - Do not tell a customer with a leftover DS record to change records,

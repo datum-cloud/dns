@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 
 	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
 	"go.miloapis.com/dns/internal/cmd/dns/util"
@@ -125,7 +126,11 @@ func printZoneDetail(out io.Writer, z *dnsv1alpha1.DNSZone, project string, sets
 		printDelegationInstructions(out, domain, d)
 	}
 
-	printZoneNextSteps(out, util.ZoneArg(z), word)
+	reason, message := "", ""
+	if accepted := apimeta.FindStatusCondition(z.Status.Conditions, util.CondAccepted); accepted != nil {
+		reason, message = accepted.Reason, accepted.Message
+	}
+	printZoneNextSteps(out, util.ZoneArg(z), word, reason, message)
 }
 
 // printZoneNextSteps offers what is worth doing next, which depends on whether
@@ -135,8 +140,17 @@ func printZoneDetail(out io.Writer, z *dnsv1alpha1.DNSZone, project string, sets
 // not a next step — it is an instruction to do something that will not take
 // effect, offered at the exact moment the reader is trying to find out what is
 // wrong.
-func printZoneNextSteps(out io.Writer, domain, status string) {
+func printZoneNextSteps(out io.Writer, domain, status, reason, message string) {
 	_, _ = fmt.Fprintf(out, "\nNext steps:\n")
+
+	if status == util.StatusRejected && reason == util.ReasonDNSZoneInUse {
+		_, _ = fmt.Fprintf(out, "  The zone is not serving changes.\n")
+		for _, line := range zoneInUseAdvice(message) {
+			_, _ = fmt.Fprintf(out, "  %s\n", line)
+		}
+		_, _ = fmt.Fprintf(out, "\n  Give up on it:           datumctl dns zone delete %s\n", domain)
+		return
+	}
 
 	if status == util.StatusRejected || status == util.StatusError {
 		_, _ = fmt.Fprintf(out, "  The zone is not serving changes while it is %s. The Status line above\n", strings.ToLower(status))

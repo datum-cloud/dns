@@ -47,6 +47,8 @@ is missing.
   check hasn't run or has nothing to compare against yet.
 - Do not tell a customer to fix delegation before confirming their zone
   is Accepted and Programmed first — `zone-not-resolving` sets that
-  order for a reason.
+  order for a reason. The exception is a zone that reports
+  PendingDomainVerification, where delegation is one way to verify;
+  `domain-verification` covers when to suggest it.
 - Do not guess which nameservers are missing from a summary count alone;
   always read the per-nameserver list and name them.

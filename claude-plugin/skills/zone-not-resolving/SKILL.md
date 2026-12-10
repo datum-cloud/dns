@@ -1,6 +1,6 @@
 ---
 name: zone-not-resolving
-description: Use when a domain on Datum DNS isn't resolving, returns the wrong answer, or "isn't working" and the broken layer is unknown. Top-level DNS triage that checks verification, zone, delegation, then records in order.
+description: Use when a domain on Datum DNS isn't resolving, returns the wrong answer, or "isn't working" and the broken layer is unknown. Top-level DNS triage that checks the zone's admission, programming, delegation, then records in order.
 ---
 
 Call the `dns_guide` tool with `skill: "zone-not-resolving"` and follow the procedure it returns. It is the procedure Datum's own assistant follows, adjusted for the datum-mcp tools available here.

@@ -37,10 +37,19 @@ Reasons on Programmed fall into a few buckets:
   customer to act on a different object).
 - Needs a person to act, and never clears by itself: NotOwner, Conflict,
   InvalidDomain.
-- DNSZoneInUse: another zone holds the domain. With zone claims on, the
-  zone retries every minute and starts serving once the other zone is
-  deleted and any reservation of its name expires; if the other zone is
-  the customer's own, they can delete it.
+- DNSZoneInUse: another zone holds the domain, a parent, or a child. When
+  the message names the held name and says it "is claimed by another
+  project", or that another zone in this project "already serves" it,
+  the zone retries every minute and starts serving once the other zone is
+  deleted and any reservation of its name expires. When the message is
+  "DNSZone claimed by another resource", the zone may not clear on its
+  own: a few minutes after the other zone is gone, if it hasn't
+  recovered, the customer deletes and recreates it.
+  Where zone claims are on, a deleted zone's name stays reserved to its
+  project for the operator's configured reservation period: other
+  projects are refused, and the same project can recreate the zone to
+  get the name back. Deleting a zone that serves takes its domain
+  offline. The `zone-in-use` skill covers the rest.
 - Depends on the message: PDNSError. The same reason covers a value the
   customer typed wrong, a zone still coming up, and a backend hiccup —
   read the message, don't stop at the reason code.
@@ -139,11 +148,14 @@ actually pointed at Datum's nameservers. Those are two independent facts:
   is not the same as "not delegated," and reporting it that way sends a
   customer to blame their registrar for a check that never ran.
 
-Domain ownership verification is a different, earlier gate entirely, on a
-separate Domain object. Where a zone reports PendingDomainVerification,
-nothing about it is provisioned until its domain passes verification.
-Where the platform serves zones before verification, a zone never reports
-that reason and serves as soon as it is accepted.
+Domain ownership verification happens on a separate Domain object.
+Delegating a registered domain to its zone's nameservers verifies it. A
+TXT record or an HTTP token also works, and a subdomain needs one of
+those or a verified parent. Where a zone reports PendingDomainVerification, the platform
+still requires verification, and nothing about the zone is provisioned
+until its domain passes. Where the platform serves zones before
+verification, a zone never reports that reason and serves as soon as it is
+accepted.
 
 ## DNSSEC is not supported
 

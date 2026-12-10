@@ -95,7 +95,7 @@ staging.acme.io   Pending   2         —                                unknown
 3 zones — 2 OK, 1 Pending, 0 Rejected, 0 Error
 ```
 
-Filter with `--status ok|pending|error`. Add `-o wide` for the zone's class and linked domain.
+Filter with `--status ok|pending|error|rejected`. Add `-o wide` for the zone's class and linked domain.
 
 `datumctl dns zone describe example.com` adds a delegation report, a record count by type, and suggested next commands.
 
@@ -103,6 +103,8 @@ Filter with `--status ok|pending|error`. Add `-o wide` for the zone's class and 
 
 > [!WARNING]
 > Deleting a zone deletes every record in it, and the domain stops resolving through Datum.
+
+Where zone claims are on, a deleted zone's name stays reserved to its project for the operator's configured reservation period. Other projects can't serve a zone for it during that time, and you can recreate the zone in the same project to get the name back.
 
 To confirm, type the zone name in full. Outside a terminal the command refuses to run unless you pass `--yes`:
 
@@ -366,6 +368,7 @@ Add `--verbose` to see the underlying cause.
 | The domain doesn't resolve | Run `datumctl dns zone nameservers <domain> --check`. If delegation is `Incomplete` or `Partial`, fix it at your registrar. |
 | A record is stuck at `Pending` | This is normal right after a write. If it lasts, run `datumctl dns record describe <domain> <name>` for the server's message. |
 | `N zones in this project match "<domain>"` | Several zones share the domain. See [Private zones that share a domain](#private-zones-that-share-a-domain). |
+| A zone is `Rejected` because another zone holds its name | Run `datumctl dns zone describe <domain>`. If the holder is in this or another of your projects, keep the zone that already serves. Deleting a serving zone takes its domain offline, and where zone claims are on its name stays reserved to that zone's project for a while. If the message ends `is claimed by another project` or `already serves <name>`, your zone retries on its own and starts serving once the name is free; if it hasn't recovered a few minutes after that, delete and recreate it. If the message is `DNSZone claimed by another resource`, your zone may not clear on its own: wait a few minutes after the other zone is gone, and if it hasn't recovered, delete and recreate it. If you don't recognize the holder, contact support with proof that you own the domain; support can release a name another project holds. |
 | `Conflict` | Another record occupies that name. Usually the name isn't inside the zone — check for `www.example.com` where `www` was meant. Otherwise see [DNS record conflict troubleshooting](../troubleshooting/dnsrecordset-downstream-orphan.md). |
 | `Not owner` | Another record set owns that name; `describe` names it. Edit the record through that set, or delete the set first. Records Datum manages, such as a Gateway's, revert if you edit them. |
 

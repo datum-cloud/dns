@@ -217,9 +217,6 @@ func delegatedCell(d util.Delegation) string {
 type statusTally struct{ ok, pending, rejected, failed int }
 
 // tally counts the filtered rows by status.
-//
-// Rejected has its own bucket so the footer matches the table. Anything else
-// unrecognised counts as an error, since an unknown state is not a working one.
 func tally(rows []zoneRow) statusTally {
 	var t statusTally
 	for _, r := range rows {

@@ -280,8 +280,8 @@ func TestCreateWaitStopsOnRejection(t *testing.T) {
 	if !asCLIError(err, &ce) {
 		t.Fatalf("error is not a CLIError: %v", err)
 	}
-	if !strings.Contains(ce.Fix(), "delete this zone and\n       create it again") {
-		t.Errorf("fix = %q, want it to say a zone with this message is not retried", ce.Fix())
+	if !strings.Contains(ce.Fix(), "may not clear on its own") {
+		t.Errorf("fix = %q, want it to say a zone with this message may not clear on its own", ce.Fix())
 	}
 }
 
@@ -333,12 +333,13 @@ func TestCreateWaitInUseAdviceFollowsTheMessage(t *testing.T) {
 				"deleting a serving zone\n       takes its domain offline",
 				"If it has not recovered a few minutes after that, delete this zone",
 			},
-			notWant: []string{"is not retried"},
+			notWant: []string{"may not clear on its own"},
 		},
-		"not retried": {
+		"may not clear": {
 			message: "DNSZone claimed by another resource",
 			want: []string{
-				"This zone is not retried",
+				"This zone may not clear on its own",
+				"if it has not recovered, delete this zone and create it again",
 				"deleting a serving zone takes its domain offline",
 			},
 			notWant: []string{"retried automatically"},
@@ -591,9 +592,6 @@ func TestCreateWaitGivesUpWithAdviceThatWorks(t *testing.T) {
 	fixedSuffix(t)
 	fastPolling(t)
 
-	// Persistent failure. The zone exists — Create already succeeded — so no
-	// message here may suggest re-running the command, which would fail because
-	// the project already has a zone for the domain.
 	c := newFakeClientWith(t, flakyGet(100), zoneClass(DefaultZoneClass))
 	h := newHarness(t, c)
 
@@ -652,9 +650,6 @@ func TestCreateRejectionExplainsTheDeadObject(t *testing.T) {
 	if !asCLIError(err, &ce) {
 		t.Fatalf("error is not a CLIError: %v", err)
 	}
-	// The object was created and is parked on Accepted=False forever. Saying
-	// only "rejected" leaves the user owning a dead object they do not know is
-	// there.
 	if !strings.Contains(ce.Fix(), "datumctl dns zone delete example.com") {
 		t.Errorf("fix = %q, want it to say how to remove the parked zone", ce.Fix())
 	}

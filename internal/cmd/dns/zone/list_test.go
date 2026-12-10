@@ -161,9 +161,6 @@ func TestListStatusFilter(t *testing.T) {
 	}
 }
 
-// TestListRejectedIsItsOwnBucket pins the distinction the footer used to lose.
-// A row that reads "Rejected" counted under "Error" contradicted the table
-// directly above it.
 func TestListRejectedIsItsOwnBucket(t *testing.T) {
 	h := newHarness(t, newFakeClient(t,
 		newZone("example-com-abc123", "example.com", withRecordCount(12),

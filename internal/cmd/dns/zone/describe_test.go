@@ -462,13 +462,13 @@ func TestDescribeZoneInUseAdviceFollowsTheMessage(t *testing.T) {
 				"This zone is retried automatically and starts serving once the name is free.",
 				"If it has not recovered a few minutes after that, delete this zone and create it again.",
 			},
-			notWant: "is not retried",
+			notWant: "may not clear on its own",
 		},
-		"not retried": {
+		"may not clear": {
 			message: rejectedMessage,
 			want: []string{
 				"keep the one already serving: deleting a serving zone takes its domain offline.",
-				"This zone is not retried. Once the other zone is gone, delete this zone and create it again.",
+				"This zone may not clear on its own. Wait a few minutes after the other zone is gone, and if it has not recovered, delete this zone and create it again.",
 			},
 			notWant: "retried automatically",
 		},

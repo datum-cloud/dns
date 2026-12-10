@@ -156,10 +156,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// checkDomainFree fails early when the project already has a zone for this
-// domain. The generated object name would not collide, so the API server would
-// happily create a second zone that then loses the race for the domain and
-// parks on Accepted=False/DNSZoneInUse while the first one exists.
+// checkDomainFree is needed because generated object names never collide.
 func checkDomainFree(ctx context.Context, c client.Client, project, domain string) error {
 	var list dnsv1alpha1.DNSZoneList
 	if err := c.List(ctx, &list, client.InNamespace(util.ResourceNamespace)); err != nil {
@@ -233,10 +230,7 @@ const pollFailureTolerance = 3
 // A zone without nameservers cannot be delegated, so returning before they
 // exist hands the user a command they have to run again to learn anything.
 //
-// Every failure exit from here shares one fact: the zone was created. The wait
-// happens strictly after a successful Create, so no error from this function
-// may suggest re-running the command — that advice fails because the project
-// already has a zone for the domain.
+// Create already succeeded, so no error from here may suggest re-running it.
 func waitForNameservers(ctx context.Context, c client.Client, name, domain string, timeout time.Duration, progress io.Writer) ([]string, error) {
 	if timeout <= 0 {
 		timeout = defaultWaitTime
@@ -320,15 +314,15 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 	return assigned, nil
 }
 
-const claimsOffInUseMessage = "DNSZone claimed by another resource"
+const genericInUseMessage = "DNSZone claimed by another resource"
 
 func zoneInUseAdvice(message string) []string {
-	if message == claimsOffInUseMessage {
+	if message == genericInUseMessage {
 		return []string{
 			"Another zone holds this domain. If it is in this or another of your projects,",
 			"keep the one already serving: deleting a serving zone takes its domain offline.",
-			"This zone is not retried. Once the other zone is gone, delete this zone and",
-			"create it again.",
+			"This zone may not clear on its own. Wait a few minutes after the other zone is",
+			"gone, and if it has not recovered, delete this zone and create it again.",
 		}
 	}
 	return []string{

@@ -37,14 +37,14 @@ Reasons on Programmed fall into a few buckets:
   customer to act on a different object).
 - Needs a person to act, and never clears by itself: NotOwner, Conflict,
   InvalidDomain.
-- DNSZoneInUse: another zone holds the domain, a parent, or a child. The
-  message says whether the zone is retried. With zone claims on, the
-  message names the held name and says it "is claimed by another project"
-  or that another zone in this project "already serves" it; the zone
-  retries every minute and starts serving once the other zone is deleted
-  and any reservation of its name expires. With zone claims off, the
-  message is "DNSZone claimed by another resource" and the zone is not
-  retried, so the customer recreates it once the other zone is gone.
+- DNSZoneInUse: another zone holds the domain, a parent, or a child. When
+  the message names the held name and says it "is claimed by another
+  project", or that another zone in this project "already serves" it,
+  the zone retries every minute and starts serving once the other zone is
+  deleted and any reservation of its name expires. When the message is
+  "DNSZone claimed by another resource", the zone may not clear on its
+  own: a few minutes after the other zone is gone, if it hasn't
+  recovered, the customer deletes and recreates it.
   Where zone claims are on, a deleted zone's name stays reserved to its
   project for the operator's configured reservation period: other
   projects are refused, and the same project can recreate the zone to

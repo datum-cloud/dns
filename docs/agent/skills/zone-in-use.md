@@ -26,7 +26,7 @@ other zone lets go.
      this domain, in this or another project. Step 5 applies.
 
    Every message except the last means this zone is retried about every
-   minute.
+   minute. The last one may not clear on its own.
 
 2. Ask whether the holder could be the customer's own. The customer can't
    see which project holds the name, and neither can this assistant. Ask
@@ -55,8 +55,9 @@ other zone lets go.
    creates it again.
 
 5. Where the message reads "DNSZone claimed by another resource", this
-   zone isn't retried. Once the other zone is gone, the customer deletes
-   this zone and creates it again.
+   zone may not clear on its own. Once the other zone is gone, the
+   customer waits a few minutes, and if the zone hasn't recovered, deletes
+   it and creates it again.
 
 6. If the holder isn't one of their zones, and no reservation of theirs
    explains it, tell them to contact Datum support with proof that they
@@ -79,9 +80,7 @@ other zone lets go.
 - Do not guess or name the project that holds the name. Neither the
   customer nor this assistant can see it, and only support can act on a
   holder outside the customer's projects.
-- Do not tell the customer to delete and recreate a zone that is retried
-  until it has had a few minutes to recover after the name is free. Do
-  tell them to recreate a zone whose message reads "DNSZone claimed by
-  another resource", because nothing retries it.
+- Do not tell the customer to delete and recreate a refused zone until
+  it has had a few minutes to recover after the name is free.
 - Do not describe the zone as failed or misconfigured. It is correct as
   written and waits on another zone.

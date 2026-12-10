@@ -33,9 +33,9 @@ customer to it rather than guessing at progress.
 3. Tell them the ways to verify. The zone already has its nameservers,
    even though it doesn't serve yet:
    - Delegation: set the zone's nameservers at the registrar. Datum
-     verifies the domain once it sees them there, which can take up to
-     about a day because the registry's nameservers are read roughly
-     daily. This works only for a registered domain such as example.com,
+     verifies the domain once it sees them there. Datum's domain
+     controller refreshes a domain's registered nameservers once a day,
+     so this can take up to about a day. This works only for a registered domain such as example.com,
      not for a subdomain such as shop.example.com.
    - A TXT record published at the domain's current DNS provider.
    - An HTTP token served at the domain.

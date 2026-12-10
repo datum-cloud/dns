@@ -37,13 +37,19 @@ Reasons on Programmed fall into a few buckets:
   customer to act on a different object).
 - Needs a person to act, and never clears by itself: NotOwner, Conflict,
   InvalidDomain.
-- DNSZoneInUse: another zone holds the domain, a parent, or a child. With
-  zone claims on, the zone retries every minute and starts serving once
-  the other zone is deleted and any reservation of its name expires; if
-  the other zone is the customer's own, they can delete it. A deleted
-  zone's name stays reserved to its project for 24 hours: other projects
-  are refused, and the same project can recreate the zone to get the
-  name back. The `zone-in-use` skill covers the rest.
+- DNSZoneInUse: another zone holds the domain, a parent, or a child. The
+  message says whether the zone is retried. With zone claims on, the
+  message names the held name and says it "is claimed by another project"
+  or that another zone in this project "already serves" it; the zone
+  retries every minute and starts serving once the other zone is deleted
+  and any reservation of its name expires. With zone claims off, the
+  message is "DNSZone claimed by another resource" and the zone is not
+  retried, so the customer recreates it once the other zone is gone.
+  Where zone claims are on, a deleted zone's name stays reserved to its
+  project for the operator's configured reservation period: other
+  projects are refused, and the same project can recreate the zone to
+  get the name back. Deleting a zone that serves takes its domain
+  offline. The `zone-in-use` skill covers the rest.
 - Depends on the message: PDNSError. The same reason covers a value the
   customer typed wrong, a zone still coming up, and a backend hiccup —
   read the message, don't stop at the reason code.

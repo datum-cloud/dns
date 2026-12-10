@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 
 	dnsv1alpha1 "go.miloapis.com/dns/api/v1alpha1"
 	"go.miloapis.com/dns/internal/cmd/dns/util"
@@ -125,7 +126,11 @@ func printZoneDetail(out io.Writer, z *dnsv1alpha1.DNSZone, project string, sets
 		printDelegationInstructions(out, domain, d)
 	}
 
-	printZoneNextSteps(out, util.ZoneArg(z), word)
+	reason := ""
+	if accepted := apimeta.FindStatusCondition(z.Status.Conditions, util.CondAccepted); accepted != nil {
+		reason = accepted.Reason
+	}
+	printZoneNextSteps(out, util.ZoneArg(z), word, reason)
 }
 
 // printZoneNextSteps offers what is worth doing next, which depends on whether
@@ -135,8 +140,17 @@ func printZoneDetail(out io.Writer, z *dnsv1alpha1.DNSZone, project string, sets
 // not a next step — it is an instruction to do something that will not take
 // effect, offered at the exact moment the reader is trying to find out what is
 // wrong.
-func printZoneNextSteps(out io.Writer, domain, status string) {
+func printZoneNextSteps(out io.Writer, domain, status, reason string) {
 	_, _ = fmt.Fprintf(out, "\nNext steps:\n")
+
+	if status == util.StatusRejected && reason == util.ReasonDNSZoneInUse {
+		_, _ = fmt.Fprintf(out, "  The zone is not serving changes. Another zone holds this domain or a parent\n")
+		_, _ = fmt.Fprintf(out, "  or child of it. If that zone is in another of your projects, delete it there.\n")
+		_, _ = fmt.Fprintf(out, "  This zone can start serving once the other zone is gone and any reservation\n")
+		_, _ = fmt.Fprintf(out, "  of its name expires.\n\n")
+		_, _ = fmt.Fprintf(out, "  Give up on it:           datumctl dns zone delete %s\n", domain)
+		return
+	}
 
 	if status == util.StatusRejected || status == util.StatusError {
 		_, _ = fmt.Fprintf(out, "  The zone is not serving changes while it is %s. The Status line above\n", strings.ToLower(status))

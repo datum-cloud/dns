@@ -447,3 +447,49 @@ func TestDescribeRejectedDoesNotSuggestWriting(t *testing.T) {
 		t.Errorf("a rejected zone was told to add a record:\n%s", h.out.String())
 	}
 }
+
+func TestDescribeZoneInUseSaysItRetries(t *testing.T) {
+	z := newZone("example-com", "example.com", rejected())
+	h := newHarness(t, newFakeClient(t, z))
+	if err := h.run("zone", "describe", "example.com"); err != nil {
+		t.Fatalf("zone describe: %v", err)
+	}
+
+	out := collapse(h.out.String())
+	for _, want := range []string{
+		"Another zone holds this domain or a parent or child of it.",
+		"If that zone is in another of your projects, delete it there.",
+		"This zone can start serving once the other zone is gone and any reservation of its name expires.",
+		"Give up on it: datumctl dns zone delete example.com",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("describe of a DNSZoneInUse zone is missing %q:\n%s", want, h.out.String())
+		}
+	}
+	if strings.Contains(out, "Add a record:") {
+		t.Errorf("a refused zone was told to add a record:\n%s", h.out.String())
+	}
+}
+
+func TestDescribeOtherRejectionKeepsGenericAdvice(t *testing.T) {
+	z := newZone("example-com", "example.com")
+	z.Status.Conditions = []metav1.Condition{{
+		Type:               "Accepted",
+		Status:             metav1.ConditionFalse,
+		Reason:             "InvalidDomain",
+		Message:            "co.uk is a public suffix",
+		LastTransitionTime: metav1.Now(),
+	}}
+	h := newHarness(t, newFakeClient(t, z))
+	if err := h.run("zone", "describe", "example.com"); err != nil {
+		t.Fatalf("zone describe: %v", err)
+	}
+
+	out := collapse(h.out.String())
+	if strings.Contains(out, "can start serving once") {
+		t.Errorf("a zone rejected for another reason was told it retries:\n%s", h.out.String())
+	}
+	if !strings.Contains(out, "not serving changes") {
+		t.Errorf("a rejected zone did not say it is not serving changes:\n%s", h.out.String())
+	}
+}

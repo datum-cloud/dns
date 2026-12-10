@@ -48,7 +48,7 @@ func listCommand() *cobra.Command {
 // addListFlags registers the list flags. It is shared with the bare `zone`
 // group, which lists.
 func addListFlags(cmd *cobra.Command) {
-	cmd.Flags().String("status", "", "Filter by status: ok, pending, error")
+	cmd.Flags().String("status", "", "Filter by status: ok, pending, error, rejected")
 	cmd.Flags().StringP("output", "o", "table", "Output format: table, wide, json, yaml, name")
 	cmd.Flags().Bool("no-headers", false, "Omit the table header row (table and wide only)")
 
@@ -218,13 +218,8 @@ type statusTally struct{ ok, pending, rejected, failed int }
 
 // tally counts the filtered rows by status.
 //
-// Rejected has its own bucket rather than being folded into Error. They are
-// different states needing different actions — admission refused a Rejected
-// zone and the object has to be deleted, while an Error zone failed to program
-// and may yet recover — and a row that reads "Rejected" being counted under
-// "Error" is a footer that contradicts the table above it. Anything else
-// unrecognised still counts as an error, since an unknown state is not a
-// working one.
+// Rejected has its own bucket so the footer matches the table. Anything else
+// unrecognised counts as an error, since an unknown state is not a working one.
 func tally(rows []zoneRow) statusTally {
 	var t statusTally
 	for _, r := range rows {

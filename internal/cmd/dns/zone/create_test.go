@@ -388,7 +388,38 @@ func TestCreateSurfacesAdmissionRejection(t *testing.T) {
 	}
 }
 
-func TestCreateConflictExplainsTheClaim(t *testing.T) {
+func TestCreateNameClashSaysToRetry(t *testing.T) {
+	fixedSuffix(t)
+
+	c := newFakeClientWith(t, interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+			return apierrors.NewAlreadyExists(
+				schema.GroupResource{Group: dnsv1alpha1.GroupVersion.Group, Resource: "dnszones"},
+				obj.GetName())
+		},
+	}, zoneClass(DefaultZoneClass))
+	h := newHarness(t, c)
+
+	err := h.run("zone", "create", "example.com", "--no-wait")
+	if err == nil {
+		t.Fatal("expected a conflict error")
+	}
+	assertExitCode(t, err, util.ExitConflict)
+
+	var ce *util.CLIError
+	if !asCLIError(err, &ce) {
+		t.Fatalf("error is not a CLIError: %v", err)
+	}
+	if !strings.Contains(ce.Error(), `a zone object named "example-com-`) {
+		t.Errorf("error = %q, want it to name the clashing object", ce.Error())
+	}
+	if !strings.Contains(ce.Fix(), "run the command again") {
+		t.Errorf("fix = %q, want it to say a retry picks a new name", ce.Fix())
+	}
+	assertNoClaimWording(t, ce)
+}
+
+func TestCreateConflictPassesTheServerMessageThrough(t *testing.T) {
 	fixedSuffix(t)
 
 	c := newFakeClientWith(t, interceptor.Funcs{
@@ -410,9 +441,18 @@ func TestCreateConflictExplainsTheClaim(t *testing.T) {
 	if !asCLIError(err, &ce) {
 		t.Fatalf("error is not a CLIError: %v", err)
 	}
-	// The claim is not self-healing, so the fix has to say what to do.
-	if !strings.Contains(ce.Fix(), "delete the zone that holds it") {
-		t.Errorf("fix = %q, want it to explain the claim does not clear itself", ce.Fix())
+	if !strings.Contains(ce.Error(), errStub{}.Error()) {
+		t.Errorf("error = %q, want the server's own message", ce.Error())
+	}
+	assertNoClaimWording(t, ce)
+}
+
+func assertNoClaimWording(t *testing.T, ce *util.CLIError) {
+	t.Helper()
+	for _, s := range []string{"is already claimed", "clear itself", "delete the zone that holds it"} {
+		if strings.Contains(ce.Error()+ce.Fix(), s) {
+			t.Errorf("error %q, fix %q: a create conflict is not a domain claim, want no %q", ce.Error(), ce.Fix(), s)
+		}
 	}
 }
 
@@ -462,8 +502,8 @@ func TestCreateWaitGivesUpWithAdviceThatWorks(t *testing.T) {
 	fastPolling(t)
 
 	// Persistent failure. The zone exists — Create already succeeded — so no
-	// message here may suggest re-running the command, which would fail with
-	// "already claimed".
+	// message here may suggest re-running the command, which would fail because
+	// the project already has a zone for the domain.
 	c := newFakeClientWith(t, flakyGet(100), zoneClass(DefaultZoneClass))
 	h := newHarness(t, c)
 

@@ -777,3 +777,40 @@ func TestReconcile_CoexistenceConflict_RequeuesWithoutError(t *testing.T) {
 		t.Fatalf("expected Programmed=False/Conflict, got %+v", cond)
 	}
 }
+
+func TestReconcile_ZoneRefMove_DeletesRRSetFromOldZone(t *testing.T) {
+	t.Parallel()
+
+	scheme := newScheme(t)
+	oldZone, zc := newZoneAndClass("example-com")
+	newZone := oldZone.DeepCopy()
+	newZone.Name = "sub-example-com"
+	newZone.Spec.DomainName = "sub.example.com"
+	rs := newARecordSet("app", newZone.Name, "app", "192.0.2.10")
+
+	dnsHandler, err := dns.New("fake", "fake")
+	if err != nil {
+		t.Fatalf("failed to create fake DNS handler: %v", err)
+	}
+	r := &controller.DNSRecordSetPowerDNSReconciler{
+		Client: newFakeClient(t, scheme, oldZone, newZone, zc, rs),
+		Scheme: scheme,
+		DNS:    dnsHandler,
+	}
+	fakeClient := dnsHandler.Client.DNSController.(*fakedns.FakeDNSClient)
+
+	ctx := context.Background()
+	if _, err := r.Reconcile(ctx, newPDNSRequest(oldZone.Name, "app.sub")); err != nil {
+		t.Fatalf("reconcile old zone: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, newPDNSRequest(newZone.Name, "app")); err != nil {
+		t.Fatalf("reconcile new zone: %v", err)
+	}
+
+	if len(fakeClient.DeleteCalls) != 1 || fakeClient.DeleteCalls[0].Zone != "example.com" || fakeClient.DeleteCalls[0].OwnerName != "app.sub" {
+		t.Fatalf("expected the old zone RRset to be deleted, got %+v", fakeClient.DeleteCalls)
+	}
+	if len(fakeClient.ReplaceCalls) != 1 || fakeClient.ReplaceCalls[0].Zone != "sub.example.com" || fakeClient.ReplaceCalls[0].OwnerName != "app" {
+		t.Fatalf("expected the new zone RRset to be written, got %+v", fakeClient.ReplaceCalls)
+	}
+}

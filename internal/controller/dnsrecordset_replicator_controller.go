@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -149,10 +150,11 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 	// the fresh object that has the updated owner metadata.
 	if !metav1.IsControlledBy(&upstream, &zone) {
 		base := upstream.DeepCopy()
+		removeZoneControllerReference(&upstream)
 		if err := controllerutil.SetControllerReference(&zone, &upstream, upstreamCluster.GetScheme()); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := upstreamCluster.GetClient().Patch(ctx, &upstream, client.MergeFrom(base)); err != nil {
+		if err := upstreamCluster.GetClient().Patch(ctx, &upstream, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, err
 		}
 		// Return to reconcile with updated owner metadata
@@ -378,6 +380,19 @@ func (r *DNSRecordSetReplicator) updateStatus(
 	base := upstream.DeepCopy()
 	upstream.Status = *downstreamStatus
 	return c.Status().Patch(ctx, upstream, client.MergeFrom(base))
+}
+
+func removeZoneControllerReference(rs *dnsv1alpha1.DNSRecordSet) {
+	zoneGK := dnsv1alpha1.GroupVersion.WithKind("DNSZone").GroupKind()
+	refs := make([]metav1.OwnerReference, 0, len(rs.OwnerReferences))
+	for _, ref := range rs.OwnerReferences {
+		gv, err := schema.ParseGroupVersion(ref.APIVersion)
+		if err == nil && ref.Controller != nil && *ref.Controller && gv.Group == zoneGK.Group && ref.Kind == zoneGK.Kind {
+			continue
+		}
+		refs = append(refs, ref)
+	}
+	rs.SetOwnerReferences(refs)
 }
 
 // ensureDisplayAnnotations sets the display-name and display-value annotations

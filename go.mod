@@ -2,7 +2,7 @@ module go.miloapis.com/dns
 
 go 1.26.4
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/miekg/dns v1.1.74

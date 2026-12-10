@@ -246,6 +246,7 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 	var assigned []string
 	var rejected error
 	var rejectedReason string
+	var rejectedMessage string
 	var lastErr error
 	consecutive := 0
 
@@ -274,6 +275,7 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 				rejected = util.NewCLIError(util.ExitInvalid,
 					fmt.Sprintf("the zone was rejected: %s", accepted.Message))
 				rejectedReason = accepted.Reason
+				rejectedMessage = accepted.Message
 				return false, rejected
 			}
 
@@ -291,11 +293,16 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 	switch {
 	case rejected != nil && rejectedReason == util.ReasonDNSZoneInUse:
 		return nil, util.NewCLIError(util.ExitInvalid, rejected.Error()).
-			WithFix("another zone holds this domain. If that zone is yours, delete it. This zone can\n" +
-				"       start serving once the other zone is gone and any reservation of its name\n" +
-				"       expires; " + checkOnIt + "\n" +
+			WithFix(strings.Join(zoneInUseAdvice(rejectedMessage), "\n       ") + "\n       " + checkOnIt + "\n" +
 				"       To give up on it, remove it with:\n" +
 				"       datumctl dns zone delete " + domain).
+			WithCause(rejected)
+	case rejected != nil && rejectedReason == util.ReasonPendingDomainVerification:
+		return nil, util.NewCLIError(util.ExitInvalid,
+			fmt.Sprintf("the zone is waiting for domain verification: %s", rejectedMessage)).
+			WithFix("this platform verifies a domain before serving its zone, and the zone starts\n" +
+				"       serving on its own once the domain verifies. The domain's Domain resource\n" +
+				"       says how to verify it; " + checkOnIt).
 			WithCause(rejected)
 	case rejected != nil:
 		return nil, util.NewCLIError(util.ExitInvalid, rejected.Error()).
@@ -311,6 +318,27 @@ func waitForNameservers(ctx context.Context, c client.Client, name, domain strin
 		return nil, util.NewCLIError(ce.Code(), ce.Error()).WithFix(checkOnIt).WithCause(firstNonNil(lastErr, err))
 	}
 	return assigned, nil
+}
+
+const claimsOffInUseMessage = "DNSZone claimed by another resource"
+
+func zoneInUseAdvice(message string) []string {
+	if message == claimsOffInUseMessage {
+		return []string{
+			"Another zone holds this domain. If it is in this or another of your projects,",
+			"keep the one already serving: deleting a serving zone takes its domain offline.",
+			"This zone is not retried. Once the other zone is gone, delete this zone and",
+			"create it again.",
+		}
+	}
+	return []string{
+		"Another zone holds this domain, or a parent or child of it. If it is in this or",
+		"another of your projects, keep the one already serving: deleting a serving zone",
+		"takes its domain offline, and its name stays reserved to that zone's project",
+		"for a while. This zone is retried automatically and starts serving once the name",
+		"is free. If it has not recovered a few minutes after that, delete this zone and",
+		"create it again.",
+	}
 }
 
 func firstNonNil(errs ...error) error {

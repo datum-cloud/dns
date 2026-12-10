@@ -280,8 +280,98 @@ func TestCreateWaitStopsOnRejection(t *testing.T) {
 	if !asCLIError(err, &ce) {
 		t.Fatalf("error is not a CLIError: %v", err)
 	}
-	if !strings.Contains(ce.Fix(), "start serving once the other zone is gone") {
-		t.Errorf("fix = %q, want it to say the zone can still serve", ce.Fix())
+	if !strings.Contains(ce.Fix(), "delete this zone and\n       create it again") {
+		t.Errorf("fix = %q, want it to say a zone with this message is not retried", ce.Fix())
+	}
+}
+
+func createRefusedWith(t *testing.T, reason, message string) *util.CLIError {
+	t.Helper()
+	fixedSuffix(t)
+	fastPolling(t)
+
+	c := newFakeClientWith(t, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := cl.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if z, isZone := obj.(*dnsv1alpha1.DNSZone); isZone {
+				z.Status.Conditions = []metav1.Condition{{
+					Type:               util.CondAccepted,
+					Status:             metav1.ConditionFalse,
+					Reason:             reason,
+					Message:            message,
+					LastTransitionTime: metav1.Now(),
+				}}
+			}
+			return nil
+		},
+	}, zoneClass(DefaultZoneClass))
+	h := newHarness(t, c)
+
+	err := h.run("zone", "create", "example.com", "--timeout", "5s")
+	if err == nil {
+		t.Fatal("expected the refusal to surface")
+	}
+	var ce *util.CLIError
+	if !asCLIError(err, &ce) {
+		t.Fatalf("error is not a CLIError: %v", err)
+	}
+	return ce
+}
+
+func TestCreateWaitInUseAdviceFollowsTheMessage(t *testing.T) {
+	tests := map[string]struct {
+		message string
+		want    []string
+		notWant []string
+	}{
+		"retried": {
+			message: "example.com, a parent of shop.example.com, is claimed by another project.",
+			want: []string{
+				"retried automatically",
+				"deleting a serving zone\n       takes its domain offline",
+				"If it has not recovered a few minutes after that, delete this zone",
+			},
+			notWant: []string{"is not retried"},
+		},
+		"not retried": {
+			message: "DNSZone claimed by another resource",
+			want: []string{
+				"This zone is not retried",
+				"deleting a serving zone takes its domain offline",
+			},
+			notWant: []string{"retried automatically"},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			ce := createRefusedWith(t, util.ReasonDNSZoneInUse, tt.message)
+			for _, s := range tt.want {
+				if !strings.Contains(ce.Fix(), s) {
+					t.Errorf("fix = %q, want %q", ce.Fix(), s)
+				}
+			}
+			for _, s := range tt.notWant {
+				if strings.Contains(ce.Fix(), s) {
+					t.Errorf("fix = %q, want no %q", ce.Fix(), s)
+				}
+			}
+		})
+	}
+}
+
+func TestCreateWaitPendingVerificationSaysItClears(t *testing.T) {
+	ce := createRefusedWith(t, util.ReasonPendingDomainVerification,
+		"Waiting for domain ownership verification before provisioning DNS")
+	if strings.Contains(ce.Error(), "rejected") {
+		t.Errorf("error = %q, want it not to call a zone waiting on verification rejected", ce.Error())
+	}
+	if strings.Contains(ce.Fix(), "will stay in this state") {
+		t.Errorf("fix = %q, want it not to call the wait permanent", ce.Fix())
+	}
+	if !strings.Contains(ce.Fix(), "starts\n       serving on its own once the domain verifies") {
+		t.Errorf("fix = %q, want it to say the zone serves once the domain verifies", ce.Fix())
 	}
 }
 

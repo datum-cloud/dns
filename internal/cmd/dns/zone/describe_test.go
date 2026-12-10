@@ -448,26 +448,53 @@ func TestDescribeRejectedDoesNotSuggestWriting(t *testing.T) {
 	}
 }
 
-func TestDescribeZoneInUseSaysItRetries(t *testing.T) {
-	z := newZone("example-com", "example.com", rejected())
-	h := newHarness(t, newFakeClient(t, z))
-	if err := h.run("zone", "describe", "example.com"); err != nil {
-		t.Fatalf("zone describe: %v", err)
+func TestDescribeZoneInUseAdviceFollowsTheMessage(t *testing.T) {
+	tests := map[string]struct {
+		message string
+		want    []string
+		notWant string
+	}{
+		"retried": {
+			message: "example.com is claimed by another project.",
+			want: []string{
+				"If it is in this or another of your projects, keep the one already serving",
+				"deleting a serving zone takes its domain offline, and its name stays reserved to that zone's project",
+				"This zone is retried automatically and starts serving once the name is free.",
+				"If it has not recovered a few minutes after that, delete this zone and create it again.",
+			},
+			notWant: "is not retried",
+		},
+		"not retried": {
+			message: rejectedMessage,
+			want: []string{
+				"keep the one already serving: deleting a serving zone takes its domain offline.",
+				"This zone is not retried. Once the other zone is gone, delete this zone and create it again.",
+			},
+			notWant: "retried automatically",
+		},
 	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			z := newZone("example-com", "example.com", rejected())
+			z.Status.Conditions[0].Message = tt.message
+			h := newHarness(t, newFakeClient(t, z))
+			if err := h.run("zone", "describe", "example.com"); err != nil {
+				t.Fatalf("zone describe: %v", err)
+			}
 
-	out := collapse(h.out.String())
-	for _, want := range []string{
-		"Another zone holds this domain or a parent or child of it.",
-		"If that zone is in another of your projects, delete it there.",
-		"This zone can start serving once the other zone is gone and any reservation of its name expires.",
-		"Give up on it: datumctl dns zone delete example.com",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("describe of a DNSZoneInUse zone is missing %q:\n%s", want, h.out.String())
-		}
-	}
-	if strings.Contains(out, "Add a record:") {
-		t.Errorf("a refused zone was told to add a record:\n%s", h.out.String())
+			out := collapse(h.out.String())
+			for _, want := range append(tt.want, "Give up on it: datumctl dns zone delete example.com") {
+				if !strings.Contains(out, want) {
+					t.Errorf("describe is missing %q:\n%s", want, h.out.String())
+				}
+			}
+			if strings.Contains(out, tt.notWant) {
+				t.Errorf("describe says %q:\n%s", tt.notWant, h.out.String())
+			}
+			if strings.Contains(out, "Add a record:") {
+				t.Errorf("a refused zone was told to add a record:\n%s", h.out.String())
+			}
+		})
 	}
 }
 
@@ -486,7 +513,7 @@ func TestDescribeOtherRejectionKeepsGenericAdvice(t *testing.T) {
 	}
 
 	out := collapse(h.out.String())
-	if strings.Contains(out, "can start serving once") {
+	if strings.Contains(out, "retried") {
 		t.Errorf("a zone rejected for another reason was told it retries:\n%s", h.out.String())
 	}
 	if !strings.Contains(out, "not serving changes") {

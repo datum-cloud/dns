@@ -126,11 +126,11 @@ func printZoneDetail(out io.Writer, z *dnsv1alpha1.DNSZone, project string, sets
 		printDelegationInstructions(out, domain, d)
 	}
 
-	reason := ""
+	reason, message := "", ""
 	if accepted := apimeta.FindStatusCondition(z.Status.Conditions, util.CondAccepted); accepted != nil {
-		reason = accepted.Reason
+		reason, message = accepted.Reason, accepted.Message
 	}
-	printZoneNextSteps(out, util.ZoneArg(z), word, reason)
+	printZoneNextSteps(out, util.ZoneArg(z), word, reason, message)
 }
 
 // printZoneNextSteps offers what is worth doing next, which depends on whether
@@ -140,15 +140,15 @@ func printZoneDetail(out io.Writer, z *dnsv1alpha1.DNSZone, project string, sets
 // not a next step — it is an instruction to do something that will not take
 // effect, offered at the exact moment the reader is trying to find out what is
 // wrong.
-func printZoneNextSteps(out io.Writer, domain, status, reason string) {
+func printZoneNextSteps(out io.Writer, domain, status, reason, message string) {
 	_, _ = fmt.Fprintf(out, "\nNext steps:\n")
 
 	if status == util.StatusRejected && reason == util.ReasonDNSZoneInUse {
-		_, _ = fmt.Fprintf(out, "  The zone is not serving changes. Another zone holds this domain or a parent\n")
-		_, _ = fmt.Fprintf(out, "  or child of it. If that zone is in another of your projects, delete it there.\n")
-		_, _ = fmt.Fprintf(out, "  This zone can start serving once the other zone is gone and any reservation\n")
-		_, _ = fmt.Fprintf(out, "  of its name expires.\n\n")
-		_, _ = fmt.Fprintf(out, "  Give up on it:           datumctl dns zone delete %s\n", domain)
+		_, _ = fmt.Fprintf(out, "  The zone is not serving changes.\n")
+		for _, line := range zoneInUseAdvice(message) {
+			_, _ = fmt.Fprintf(out, "  %s\n", line)
+		}
+		_, _ = fmt.Fprintf(out, "\n  Give up on it:           datumctl dns zone delete %s\n", domain)
 		return
 	}
 

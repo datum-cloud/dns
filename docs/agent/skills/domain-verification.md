@@ -3,14 +3,17 @@
 Use when a zone reports PendingDomainVerification, when `dns_zones_get`
 shows `domainLinked: false`, or when a customer asks why a zone they just
 created isn't doing anything and it reports PendingDomainVerification.
-Where the platform requires verification, this is the earliest gate in
-DNS: until the customer proves they own the domain, nothing about the zone
-is provisioned at all, and every later check — programming, delegation, individual records
-— will look broken for a reason that has nothing to do with them.
+PendingDomainVerification appears only where the platform still requires
+verification before it serves a zone. There, until the customer proves
+they own the domain, nothing about the zone is served, and every later
+check (programming, delegation, individual records) will look broken for
+a reason that has nothing to do with them. Where the platform serves
+zones before verification, a zone never reports this reason; don't
+present verification as a step a new zone needs.
 
-The work that clears this happens on a different object, in a different
-part of Datum, that this assistant cannot read. Say so plainly and hand
-the customer to it rather than guessing at progress.
+The verification status lives on a different object, in a different part
+of Datum, that this assistant cannot read. Say so plainly and hand the
+customer to it rather than guessing at progress.
 
 ## Procedure
 
@@ -27,12 +30,21 @@ the customer to it rather than guessing at progress.
    - This clears by itself the moment verification completes, and only
      then.
 
-3. Point them at where the work happens: the Domain object for their
-   domain, which carries its own status and the specific instructions
-   they need. Verification is proved either by publishing a value Datum
-   gives them at their current DNS provider, or by serving a token over
-   HTTP at the domain. Which of the two applies, and the exact value,
-   both come from that Domain object — not from anything here.
+3. Tell them the ways to verify. The zone already has its nameservers,
+   even though it doesn't serve yet:
+   - Delegation: set the zone's nameservers at the registrar. Datum
+     verifies the domain once it sees them there. This works only for a
+     registered domain such as example.com, not for a subdomain such as
+     shop.example.com.
+   - A TXT record published at the domain's current DNS provider.
+   - An HTTP token served at the domain.
+   The Domain object for their domain carries the exact TXT value and
+   token, and its status says why verification hasn't completed yet.
+
+   Delegation suits a domain that doesn't serve anything yet. If the
+   domain answers today from another provider, delegating now stops it
+   resolving until verification completes and the zone starts serving,
+   so suggest the TXT record or HTTP token first, then delegation.
 
 4. Say what you cannot see. This assistant reads DNS zones and records.
    It cannot read the Domain object's verification status, cannot tell
@@ -53,10 +65,11 @@ the customer to it rather than guessing at progress.
 
 ## Do not
 
-- Do not send the customer to their registrar to fix delegation while
-  verification is outstanding. Nameservers are not the problem yet, and
-  changing them will not clear this. `zone-not-resolving` puts
-  verification first for exactly this reason.
+- Do not suggest delegation for a subdomain zone. It verifies only a
+  registered domain; a subdomain needs the TXT record or HTTP token, or
+  a verified parent.
+- Do not suggest delegation for a domain that resolves today without
+  saying it stops resolving until the zone serves.
 - Do not describe a zone waiting on verification as failed, rejected, or
   misconfigured. It is waiting on the customer, and telling them
   otherwise sends them to re-create a zone that is already correct.

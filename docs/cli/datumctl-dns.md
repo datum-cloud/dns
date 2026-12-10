@@ -95,7 +95,7 @@ staging.acme.io   Pending   2         —                                unknown
 3 zones — 2 OK, 1 Pending, 0 Rejected, 0 Error
 ```
 
-Filter with `--status ok|pending|error`. Add `-o wide` for the zone's class and linked domain.
+Filter with `--status ok|pending|error|rejected`. Add `-o wide` for the zone's class and linked domain.
 
 `datumctl dns zone describe example.com` adds a delegation report, a record count by type, and suggested next commands.
 
@@ -103,6 +103,8 @@ Filter with `--status ok|pending|error`. Add `-o wide` for the zone's class and 
 
 > [!WARNING]
 > Deleting a zone deletes every record in it, and the domain stops resolving through Datum.
+
+After you delete a zone, its name stays reserved to your project for 24 hours. Other projects can't create a zone for it during that time, and you can recreate the zone in the same project to get the name back.
 
 To confirm, type the zone name in full. Outside a terminal the command refuses to run unless you pass `--yes`:
 
@@ -366,6 +368,7 @@ Add `--verbose` to see the underlying cause.
 | The domain doesn't resolve | Run `datumctl dns zone nameservers <domain> --check`. If delegation is `Incomplete` or `Partial`, fix it at your registrar. |
 | A record is stuck at `Pending` | This is normal right after a write. If it lasts, run `datumctl dns record describe <domain> <name>` for the server's message. |
 | `N zones in this project match "<domain>"` | Several zones share the domain. See [Private zones that share a domain](#private-zones-that-share-a-domain). |
+| A zone is `Rejected` with a message ending `is claimed by another project` | A zone in another project holds the name the message gives, which can be a parent or child of your zone. If it's one of your own projects, delete the zone there. Your zone retries on its own and starts serving once the other zone is deleted and any 24-hour reservation of its name ends. If you don't recognize the holder, contact support. |
 | `Conflict` | Another record occupies that name. Usually the name isn't inside the zone — check for `www.example.com` where `www` was meant. Otherwise see [DNS record conflict troubleshooting](../troubleshooting/dnsrecordset-downstream-orphan.md). |
 | `Not owner` | Another record set owns that name; `describe` names it. Edit the record through that set, or delete the set first. Records Datum manages, such as a Gateway's, revert if you edit them. |
 

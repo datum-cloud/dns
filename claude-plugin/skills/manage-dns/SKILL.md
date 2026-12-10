@@ -57,7 +57,9 @@ datumctl dns record apply example.com -f example.com.zone --dry-run
 - A zone's domain name can't change after it is created.
 - `zone delete` removes every record in the zone and the domain stops
   resolving through Datum. Confirm the exact zone name with the person
-  before passing `--yes`.
+  before passing `--yes`. The name stays reserved to the project for 24
+  hours afterward: other projects can't take it, and recreating the zone
+  in the same project gets it back.
 - Records Datum manages (the zone's SOA and apex NS, a Gateway's records)
   revert if edited. `record apply --prune` leaves them alone. See
   `managed-record-refused` for where those edits belong.

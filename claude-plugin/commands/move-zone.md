@@ -16,8 +16,11 @@ these steps, reporting each result before moving on:
 
 2. Find or create the zone. Run `datumctl dns zone describe $1`. If it isn't
    found, offer `datumctl dns zone create $1`. If the zone reports
-   PendingDomainVerification, follow `domain-verification`; records can be
-   staged, but nothing goes live until it clears.
+   DNSZoneInUse, another zone holds the name: follow `zone-in-use` and stop
+   until the zone is accepted. If the platform still requires verification
+   and the zone reports PendingDomainVerification, follow
+   `domain-verification`; records can be staged, but nothing goes live until
+   it clears.
 
 3. Check DNSSEC. Ask the person to run `dig +short DS $1`, or run it if a
    shell is available. If it prints anything, stop and walk them through the

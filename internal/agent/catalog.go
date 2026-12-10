@@ -116,6 +116,7 @@ const (
 	SkillManagedRecord       = "managed-record-refused"
 	SkillRecordCreate        = "record-create"
 	SkillZoneImport          = "zone-import"
+	SkillZoneInUse           = "zone-in-use"
 )
 
 // catalog is the full reason vocabulary. Entries key off
@@ -206,6 +207,7 @@ var catalog = []ReasonInfo{
 		Remediation: "If the zone holding the domain is yours, delete it or use a different domain. " +
 			"Otherwise, with zone claims on, this zone serves once the other zone is deleted and any " +
 			"reservation of its name expires; with them off, delete and recreate this zone after that.",
+		Skill: SkillZoneInUse,
 	},
 
 	// ------------------------------------------------------------- conflict
@@ -318,5 +320,6 @@ func AllSkills() []string {
 		SkillManagedRecord,
 		SkillRecordCreate,
 		SkillZoneImport,
+		SkillZoneInUse,
 	}
 }

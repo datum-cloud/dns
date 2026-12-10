@@ -68,7 +68,7 @@ spec:
       mutating: []
   skills:
   - name: zone-not-resolving
-    description: Triage a domain that is not resolving, in the order verification, admission, programming, then delegation, including a DS record left at the registrar
+    description: Triage a domain that is not resolving, in the order admission, programming, then delegation, including a DS record left at the registrar
     source: https://dns-mcp.datum-dns-system.svc.cluster.local:8080/runbooks/zone-not-resolving.md
   - name: record-not-programmed
     description: Read per-name record status rather than the aggregate, and branch on the reason it reports
@@ -83,7 +83,7 @@ spec:
     description: Compare assigned nameservers against what the registrar publishes, and read the four states correctly
     source: https://dns-mcp.datum-dns-system.svc.cluster.local:8080/runbooks/delegation-check.md
   - name: domain-verification
-    description: Handle a zone waiting on domain ownership verification, which completes on a different object
+    description: Handle a zone waiting on domain ownership verification where the platform requires it, verified by delegation, TXT record, or HTTP token
     source: https://dns-mcp.datum-dns-system.svc.cluster.local:8080/runbooks/domain-verification.md
   - name: managed-record-refused
     description: Answer a request to edit a record another controller owns and will revert
@@ -94,6 +94,9 @@ spec:
   - name: zone-import
     description: Snapshot what a domain serves today and walk the cutover, lowering TTLs first and disabling DNSSEC
     source: https://dns-mcp.datum-dns-system.svc.cluster.local:8080/runbooks/zone-import.md
+  - name: zone-in-use
+    description: Explain a zone refused because another zone holds its name, parent, or child, how it retries, the reservation after a delete, and when to contact support
+    source: https://dns-mcp.datum-dns-system.svc.cluster.local:8080/runbooks/zone-in-use.md
   authority:
     reads:
     - gvk:

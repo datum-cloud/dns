@@ -71,6 +71,20 @@ func TestDiagnoseZone(t *testing.T) {
 	}
 }
 
+func TestDiagnoseZoneInUseSuggestsTheZoneInUseSkill(t *testing.T) {
+	d := DiagnoseZoneAt(stagingNow, zone("shop.example.com",
+		cond(sharedutil.CondAccepted, "False", sharedutil.ReasonDNSZoneInUse,
+			"example.com, a parent of shop.example.com, is claimed by another project."),
+		cond(sharedutil.CondProgrammed, "False", sharedutil.ReasonDNSZoneInUse,
+			"example.com, a parent of shop.example.com, is claimed by another project.")))
+	if d.RootCause == nil || d.RootCause.Reason != sharedutil.ReasonDNSZoneInUse {
+		t.Fatalf("RootCause = %+v, want DNSZoneInUse", d.RootCause)
+	}
+	if d.SuggestedSkill != SkillZoneInUse {
+		t.Errorf("SuggestedSkill = %q, want %q", d.SuggestedSkill, SkillZoneInUse)
+	}
+}
+
 func TestDiagnoseZoneStalledPending(t *testing.T) {
 	z := zone("example.com",
 		cond(sharedutil.CondAccepted, "True", sharedutil.ReasonAccepted, "ok"),

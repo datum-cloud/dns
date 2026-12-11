@@ -94,7 +94,7 @@ spec:
             recordType: A
             records:
             - name: edge
-              ttl: 5
+              ttl: 60
               a:
                 content: 192.0.2.10
     - assert:

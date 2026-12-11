@@ -124,3 +124,19 @@ func validatingWebhooks(t *testing.T, path, servicePath string) []admissionregis
 	}
 	return hooks
 }
+
+func TestRecordSetWebhookSeesDeletes(t *testing.T) {
+	for _, path := range []string{
+		filepath.Join("..", "..", "config", "webhook", "manifests.yaml"),
+		filepath.Join("..", "..", "config", "components", "admission-webhooks", "validating-webhook-configuration.yaml"),
+	} {
+		hook, ok := findValidatingWebhook(t, path, "/validate-dns-networking-miloapis-com-v1alpha1-dnsrecordset", "vdnsrecordset.kb.io")
+		if !ok {
+			t.Fatalf("%s registers no vdnsrecordset.kb.io webhook", path)
+		}
+		ops := []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete}
+		if len(hook.Rules) != 1 || !slices.Equal(hook.Rules[0].Operations, ops) {
+			t.Errorf("%s: vdnsrecordset.kb.io rules = %v, want operations %v", path, hook.Rules, ops)
+		}
+	}
+}

@@ -95,14 +95,20 @@ func (p *daemonProcess) reap() bool {
 	}
 }
 
+// Fail-closed transitions must retain the short kill deadline. Only normal
+// supervisor shutdown grants the child time to drain its backend health.
 func (p *daemonProcess) stop() error {
+	return p.stopWithin(time.Second)
+}
+
+func (p *daemonProcess) stopWithin(timeout time.Duration) error {
 	if p.cmd == nil || p.reap() {
 		return nil
 	}
 	_ = p.cmd.Process.Signal(unix.SIGTERM)
 	select {
 	case <-p.done:
-	case <-time.After(time.Second):
+	case <-time.After(timeout):
 		_ = p.cmd.Process.Kill()
 		select {
 		case <-p.done:
@@ -181,7 +187,11 @@ func runDaemons(ctx context.Context, config Config, ready func(context.Context) 
 	}
 	defer func() {
 		for _, p := range processes {
-			_ = p.stop()
+			if ctx.Err() != nil {
+				_ = p.stopWithin(contextdns.ShutdownTimeout)
+			} else {
+				_ = p.stop()
+			}
 		}
 	}()
 	names := make([]string, 0, len(processes))

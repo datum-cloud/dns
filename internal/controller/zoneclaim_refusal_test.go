@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 
@@ -30,6 +31,7 @@ type refusalFixture struct {
 	downstream client.Client
 	strategy   fakeStrategy
 	zone       *dnsv1alpha1.DNSZone
+	deletes    *int
 }
 
 func newRefusalFixture(t *testing.T, claims *ZoneClaims, name, domain string) refusalFixture {
@@ -52,13 +54,31 @@ func newRefusalFixture(t *testing.T, claims *ZoneClaims, name, domain string) re
 	shadow.Spec.DomainName = domain
 
 	upstream := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&dnsv1alpha1.DNSZone{}).WithObjects(zone.DeepCopy()).Build()
-	downstream := fake.NewClientBuilder().WithScheme(scheme).WithObjects(shadow).Build()
+	var sets dnsv1alpha1.ZoneClaimSetList
+	if err := claims.Reader.List(context.Background(), &sets); err != nil {
+		t.Fatal(err)
+	}
+	objs := []client.Object{shadow}
+	for i := range sets.Items {
+		objs = append(objs, sets.Items[i].DeepCopy())
+	}
+	deletes := 0
+	downstream := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			deletes++
+			return c.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	claims.Reader = downstream
+	claims.Writer = downstream
+	claims.Accounting = downstream
 	return refusalFixture{
 		r:          &DNSZoneReplicator{DownstreamClient: downstream, AccountingNamespace: "accounting", ZoneClaims: claims},
 		upstream:   upstream,
 		downstream: downstream,
 		strategy:   fakeStrategy{namespace: refusalShadowNS, name: name, client: downstream},
 		zone:       zone,
+		deletes:    &deletes,
 	}
 }
 
@@ -125,11 +145,14 @@ func TestAServingZoneDemotedByAReleaseLosesItsShadow(t *testing.T) {
 	if ok {
 		t.Fatal("a.sub.example.com is still admitted under another project's sub.example.com")
 	}
-	if after != zoneClaimRetryInterval {
-		t.Errorf("requeue after %s, want %s", after, zoneClaimRetryInterval)
+	if after != zoneClaimFirstRetryInterval {
+		t.Errorf("requeue after %s, want %s", after, zoneClaimFirstRetryInterval)
 	}
 	if f.shadowExists(t) {
 		t.Error("the demoted zone's shadow still serves")
+	}
+	if *f.deletes != 1 {
+		t.Errorf("one refusal reconcile issued %d deletes, want 1", *f.deletes)
 	}
 	assertRefused(t, f.stored(t), ReasonDNSZoneInUse)
 	if !zoneRefused(f.stored(t)) {
@@ -170,6 +193,9 @@ func TestAPublicSuffixZoneIsRefused(t *testing.T) {
 	if after != 0 {
 		t.Errorf("requeue after %s, want none", after)
 	}
+	if f.shadowExists(t) {
+		t.Error("a public suffix zone kept its shadow")
+	}
 	assertRefused(t, f.stored(t), ReasonInvalidDomain)
 }
 
@@ -184,8 +210,8 @@ func TestAZoneRefusedForAFullClaimSetRetries(t *testing.T) {
 	if ok {
 		t.Fatal("a zone past the cap was admitted")
 	}
-	if after != zoneClaimRetryInterval {
-		t.Errorf("requeue after %s, want %s", after, zoneClaimRetryInterval)
+	if after != zoneClaimFirstRetryInterval {
+		t.Errorf("requeue after %s, want %s", after, zoneClaimFirstRetryInterval)
 	}
 	assertRefused(t, f.stored(t), ReasonClaimSetFull)
 }
@@ -210,6 +236,66 @@ func TestZoneRefusedOnlyForClaimReasons(t *testing.T) {
 	}
 	if zoneRefused(&dnsv1alpha1.DNSZone{}) {
 		t.Error("a zone with no Accepted condition is refused")
+	}
+}
+
+func TestZoneClaimRetryBacksOffWhileRefused(t *testing.T) {
+	refusedFor := func(d time.Duration) *dnsv1alpha1.DNSZone {
+		z := &dnsv1alpha1.DNSZone{}
+		apimeta.SetStatusCondition(&z.Status.Conditions, metav1.Condition{
+			Type:               CondAccepted,
+			Status:             metav1.ConditionFalse,
+			Reason:             ReasonDNSZoneInUse,
+			LastTransitionTime: metav1.NewTime(time.Now().Add(-d)),
+		})
+		return z
+	}
+	for _, tc := range []struct{ elapsed, want time.Duration }{
+		{0, zoneClaimFirstRetryInterval},
+		{zoneClaimFirstRetryInterval, 2 * zoneClaimFirstRetryInterval},
+		{3 * zoneClaimFirstRetryInterval, 4 * zoneClaimFirstRetryInterval},
+		{7 * zoneClaimFirstRetryInterval, 8 * zoneClaimFirstRetryInterval},
+		{15 * zoneClaimFirstRetryInterval, zoneClaimRetryInterval},
+		{time.Hour, zoneClaimRetryInterval},
+	} {
+		if got := zoneClaimRetryAfter(refusedFor(tc.elapsed)); got != tc.want {
+			t.Errorf("refused for %s: retry after %s, want %s", tc.elapsed, got, tc.want)
+		}
+	}
+	if got := zoneClaimRetryAfter(&dnsv1alpha1.DNSZone{}); got != zoneClaimFirstRetryInterval {
+		t.Errorf("no refusal condition: retry after %s, want %s", got, zoneClaimFirstRetryInterval)
+	}
+}
+
+func TestDeleteShadowZoneDoesNotDeleteAnAbsentShadow(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := dnsv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	deletes := 0
+	downstream := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			deletes++
+			return c.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	r := &DNSZoneReplicator{
+		DownstreamClient: downstream,
+		ZoneClaims:       &ZoneClaims{Reader: fake.NewClientBuilder().WithScheme(scheme).Build()},
+	}
+	zone := &dnsv1alpha1.DNSZone{}
+	zone.Namespace = "default"
+	zone.Name = "gone"
+	zone.Spec.DomainName = "gone.example.com"
+	gone, err := r.deleteShadowZone(context.Background(), fakeStrategy{namespace: refusalShadowNS, name: "gone", client: downstream}, zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gone {
+		t.Error("an absent shadow is not reported gone")
+	}
+	if deletes != 0 {
+		t.Errorf("deleteShadowZone issued %d deletes for an absent shadow, want 0", deletes)
 	}
 }
 

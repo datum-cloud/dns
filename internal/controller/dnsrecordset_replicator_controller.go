@@ -140,9 +140,9 @@ func (r *DNSRecordSetReplicator) Reconcile(ctx context.Context, req mcreconcile.
 		return ctrl.Result{}, nil
 	}
 
-	if r.ZoneClaims && zoneRefused(&zone) {
+	if res, refused := refusedZoneResult(&zone); r.ZoneClaims && refused {
 		lg.V(1).Info("referenced DNSZone is refused; skipping downstream programming", "dnsZone", zone.Name)
-		return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, nil
+		return res, nil
 	}
 
 	// Ensure OwnerReference to upstream DNSZone (same ns).

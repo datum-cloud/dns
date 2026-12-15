@@ -236,8 +236,8 @@ func (h *handoff) admitted(project, name string) {
 
 func (h *handoff) refused(project, name string) {
 	h.t.Helper()
-	if res := h.reconcileZone(project, name); res.RequeueAfter != zoneClaimRetryInterval {
-		h.t.Errorf("%s/%s requeues after %s, want %s", project, name, res.RequeueAfter, zoneClaimRetryInterval)
+	if res := h.reconcileZone(project, name); res.RequeueAfter != zoneClaimFirstRetryInterval {
+		h.t.Errorf("%s/%s requeues after %s, want %s", project, name, res.RequeueAfter, zoneClaimFirstRetryInterval)
 	}
 	if h.shadowExists(project, name) {
 		h.t.Errorf("%s/%s still has a shadow while refused", project, name)
@@ -277,8 +277,8 @@ func TestZoneClaimHandoffThroughTheControllers(t *testing.T) {
 	for range 3 {
 		res = h.reconcileRecordSet("p1", "www")
 	}
-	if res.RequeueAfter != zoneClaimRetryInterval {
-		t.Errorf("record set under the refused zone requeues after %s, want %s", res.RequeueAfter, zoneClaimRetryInterval)
+	if res.RequeueAfter != zoneClaimFirstRetryInterval {
+		t.Errorf("record set under the refused zone requeues after %s, want %s", res.RequeueAfter, zoneClaimFirstRetryInterval)
 	}
 	var mirrored dnsv1alpha1.DNSRecordSetList
 	if err := h.downstream.List(context.Background(), &mirrored); err != nil {
@@ -297,8 +297,8 @@ func TestASameNameZoneRetriesWhileClaimsAreOn(t *testing.T) {
 	h.createZone("p2", "second", "example.com")
 
 	h.admitted("p1", "first")
-	if res := h.reconcileZone("p2", "second"); res.RequeueAfter != zoneClaimRetryInterval {
-		t.Errorf("a same-name zone requeues after %s, want %s", res.RequeueAfter, zoneClaimRetryInterval)
+	if res := h.reconcileZone("p2", "second"); res.RequeueAfter != zoneClaimFirstRetryInterval {
+		t.Errorf("a same-name zone requeues after %s, want %s", res.RequeueAfter, zoneClaimFirstRetryInterval)
 	}
 
 	h.deleteZone("p1", "first")

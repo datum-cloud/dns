@@ -290,7 +290,8 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 			)
 		}
 		if r.ZoneClaims != nil {
-			return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, nil
+			res, _ := refusedZoneResult(&upstream)
+			return res, nil
 		}
 		return ctrl.Result{}, nil
 	}
@@ -350,13 +351,8 @@ func (r *DNSZoneReplicator) Reconcile(ctx context.Context, req mcreconcile.Reque
 		return ctrl.Result{}, err
 	}
 	if r.ZoneClaims != nil {
-		// Admission and shadow creation aren't atomic: a demotion or an
-		// overlapping zone's handoff between them withdraws the shadow.
 		res, ok, cerr := r.admitZoneClaim(ctx, upstreamCl.GetClient(), strategy, eventClient, string(req.ClusterName), &upstream, serving)
 		if cerr != nil || !ok {
-			if cerr == nil {
-				_, cerr = r.deleteShadowZone(ctx, strategy, &upstream)
-			}
 			return res, cerr
 		}
 	}

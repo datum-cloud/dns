@@ -264,8 +264,8 @@ func TestAZoneInASetTooBigToImportKeepsServing(t *testing.T) {
 
 	h.zones.ZoneClaims = claims
 	for _, z := range [][2]string{{"p1", "apex"}, {"p2", "sub"}} {
-		if res := h.reconcileZone(z[0], z[1]); res.RequeueAfter != zoneClaimRetryInterval {
-			t.Errorf("%s/%s requeues after %s, want %s", z[0], z[1], res.RequeueAfter, zoneClaimRetryInterval)
+		if res := h.reconcileZone(z[0], z[1]); res.RequeueAfter != zoneClaimFirstRetryInterval {
+			t.Errorf("%s/%s requeues after %s, want %s", z[0], z[1], res.RequeueAfter, zoneClaimFirstRetryInterval)
 		}
 		if !h.shadowExists(z[0], z[1]) {
 			t.Errorf("%s/%s lost its shadow when its set was too big to import", z[0], z[1])

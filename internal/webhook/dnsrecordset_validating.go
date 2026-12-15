@@ -187,13 +187,11 @@ func (v *DNSRecordSetValidator) refusePlatformRecordEdit(ctx context.Context, ol
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
-	domainName, zoneLabel := "", oldRS.Spec.DNSZoneRef.Name
 	if err != nil {
-		logf.FromContext(ctx).V(1).Info("checking platform records without the zone domain; DNSZone lookup failed",
-			"zone", oldRS.Spec.DNSZoneRef.Name, "error", err)
-	} else {
-		domainName, zoneLabel = zone.Spec.DomainName, zone.Spec.DomainName
+		return apierrors.NewServiceUnavailable(fmt.Sprintf(
+			"cannot read DNSZone %q to check its platform records: %v", oldRS.Spec.DNSZoneRef.Name, err))
 	}
+	domainName := zone.Spec.DomainName
 
 	stored := platformRecords(oldRS, domainName)
 	if len(stored) == 0 {
@@ -203,7 +201,7 @@ func (v *DNSRecordSetValidator) refusePlatformRecordEdit(ctx context.Context, ol
 		return nil
 	}
 
-	detail := platformRecordsManaged(oldRS.Spec.RecordType, zoneLabel) + " and cannot be changed"
+	detail := platformRecordsManaged(oldRS.Spec.RecordType, domainName) + " and cannot be changed"
 	if oldRS.Spec.RecordType == dnsv1alpha1.RRTypeNS {
 		detail += "; subdomain delegations in this record set can still be edited"
 	}

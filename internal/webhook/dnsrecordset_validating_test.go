@@ -657,9 +657,24 @@ func TestDNSRecordSetValidator_PlatformRecordEdits(t *testing.T) {
 		name        string
 		oldRS       *dnsv1alpha1.DNSRecordSet
 		newRS       *dnsv1alpha1.DNSRecordSet
+		getErr      error
 		wantRefused bool
 		wantIn      []string
 	}{
+		{
+			name:        "an unreadable zone refuses the edit for a retry",
+			oldRS:       soaRecordSet(),
+			newRS:       soaEdited,
+			getErr:      errors.New("etcd unavailable"),
+			wantRefused: true,
+			wantIn:      []string{"etcd unavailable"},
+		},
+		{
+			name:   "an unchanged platform set never looks the zone up",
+			oldRS:  soaRecordSet(),
+			newRS:  soaRelabelled,
+			getErr: errors.New("etcd unavailable"),
+		},
 		{
 			name:        "editing the SOA is refused",
 			oldRS:       soaRecordSet(),
@@ -715,9 +730,15 @@ func TestDNSRecordSetValidator_PlatformRecordEdits(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			v := &DNSRecordSetValidator{
-				Client: fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(zone).Build(),
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(zone)
+			if tc.getErr != nil {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+						return tc.getErr
+					},
+				})
 			}
+			v := &DNSRecordSetValidator{Client: builder.Build()}
 			_, err := v.ValidateUpdate(context.Background(), tc.oldRS, tc.newRS)
 			assertRefusal(t, err, tc.wantRefused, tc.wantIn)
 		})

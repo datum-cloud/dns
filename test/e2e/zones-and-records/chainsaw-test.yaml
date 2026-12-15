@@ -196,7 +196,7 @@ spec:
             recordType: A
             records:
             - name: www
-              ttl: 5
+              ttl: 60
               a:
                 content: 10.0.0.1
     - assert:

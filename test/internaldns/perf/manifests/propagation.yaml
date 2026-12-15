@@ -35,6 +35,6 @@ spec:
   recordType: TXT
   records:
   - name: stamp
-    ttl: 1
+    ttl: 60
     txt:
       content: t=${STAMP}

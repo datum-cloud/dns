@@ -138,6 +138,12 @@ answers queries.
   condition visible. The webhook is advisory rather than authoritative: it
   fails open when ownership cannot be established, and the agent's first-come
   election stays the backstop.
+  It also refuses a new TTL outside 60 to 86400 seconds and new TXT data over
+  2048 characters, measured on the decoded value so data split into 255-byte
+  strings counts once. A value already stored stays writable until it changes.
+  A zone's SOA and apex NS records are platform-managed: a write that changes
+  them is refused, and so is a delete unless the zone itself is being deleted
+  or is gone. Subdomain delegations in the apex NS record set stay editable.
 
 ## Operator Configuration
 

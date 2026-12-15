@@ -58,7 +58,8 @@ func newRefusalFixture(t *testing.T, claims *ZoneClaims, name, domain string) re
 	if err := claims.Reader.List(context.Background(), &sets); err != nil {
 		t.Fatal(err)
 	}
-	objs := []client.Object{shadow}
+	objs := make([]client.Object, 0, 1+len(sets.Items))
+	objs = append(objs, shadow)
 	for i := range sets.Items {
 		objs = append(objs, sets.Items[i].DeepCopy())
 	}

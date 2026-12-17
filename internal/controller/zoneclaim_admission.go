@@ -27,6 +27,7 @@ import (
 
 const (
 	zoneClaimRetryInterval      = time.Minute
+	zoneClaimFirstRetryInterval = 5 * time.Second
 	zoneWithdrawalRetryInterval = 10 * time.Second
 )
 
@@ -386,13 +387,25 @@ func (r *DNSZoneReplicator) admitZoneClaim(ctx context.Context, c client.Client,
 	switch {
 	case errors.Is(err, errInvalidDomain):
 		msg := fmt.Sprintf("%s is a public suffix, so no zone can claim it.", upstream.Spec.DomainName)
-		return ctrl.Result{}, false, r.refuseZone(ctx, c, events, upstream, ReasonInvalidDomain, msg)
+		if err := r.refuseZone(ctx, c, events, upstream, ReasonInvalidDomain, msg); err != nil {
+			return ctrl.Result{}, false, err
+		}
+		if _, err := r.deleteShadowZone(ctx, strategy, upstream); err != nil {
+			return ctrl.Result{}, false, err
+		}
+		return ctrl.Result{}, false, nil
 	case errors.Is(err, errImportTooBig):
 		msg := fmt.Sprintf("The registered domain of %s has more existing zones than its claim set can hold, so claims for it can't be turned on. Zones in it that already serve keep serving. An operator must raise zoneClaims.maxEntries, up to 1024.", upstream.Spec.DomainName)
-		return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, false, r.refuseZone(ctx, c, events, upstream, ReasonClaimSetFull, msg)
+		if err := r.refuseZone(ctx, c, events, upstream, ReasonClaimSetFull, msg); err != nil {
+			return ctrl.Result{}, false, err
+		}
+		return ctrl.Result{RequeueAfter: zoneClaimRetryAfter(upstream)}, false, nil
 	case errors.Is(err, errClaimSetFull):
 		msg := fmt.Sprintf("The claim set for %s holds its maximum number of zones.", upstream.Spec.DomainName)
-		return ctrl.Result{RequeueAfter: zoneClaimRetryInterval}, false, r.refuseZone(ctx, c, events, upstream, ReasonClaimSetFull, msg)
+		if err := r.refuseZone(ctx, c, events, upstream, ReasonClaimSetFull, msg); err != nil {
+			return ctrl.Result{}, false, err
+		}
+		return ctrl.Result{RequeueAfter: zoneClaimRetryAfter(upstream)}, false, nil
 	case errors.Is(err, errStillServed) && serving:
 		log.FromContext(ctx).Info("keeping a serving zone admitted while an overlapping zone of another project is still served",
 			"zone", upstream.Name, "overlapping", blocker.Name)
@@ -410,7 +423,7 @@ func (r *DNSZoneReplicator) admitZoneClaim(ctx context.Context, c client.Client,
 		if err := r.refuseZone(ctx, c, events, upstream, ReasonDNSZoneInUse, zoneClaimMessage(entry, blocker)); err != nil {
 			return ctrl.Result{}, false, err
 		}
-		res := ctrl.Result{RequeueAfter: zoneClaimRetryInterval}
+		res := ctrl.Result{RequeueAfter: zoneClaimRetryAfter(upstream)}
 		gone, err := r.deleteShadowZone(ctx, strategy, upstream)
 		if err != nil || !gone {
 			return res, false, err
@@ -458,21 +471,25 @@ func (r *DNSZoneReplicator) patchNotReady(ctx context.Context, c client.Client, 
 }
 
 // deleteShadowZone reports gone=true once an uncached read confirms the shadow
-// no longer exists.
+// no longer exists. It deletes only a shadow the read finds.
 func (r *DNSZoneReplicator) deleteShadowZone(ctx context.Context, strategy downstreamclient.ResourceStrategy, upstream *dnsv1alpha1.DNSZone) (bool, error) {
 	md, err := strategy.ObjectMetaFromUpstreamObject(ctx, upstream)
 	if err != nil {
 		return false, err
 	}
+	key := client.ObjectKey{Namespace: md.Namespace, Name: md.Name}
 	shadow := &dnsv1alpha1.DNSZone{}
-	shadow.Namespace = md.Namespace
-	shadow.Name = md.Name
+	if err := r.ZoneClaims.Reader.Get(ctx, key, shadow); apierrors.IsNotFound(err) {
+		return true, nil
+	} else if err != nil {
+		return false, err
+	}
 	if err := r.DownstreamClient.Delete(ctx, shadow); err == nil {
 		log.FromContext(ctx).Info("deleted the shadow zone of a contested zone", "namespace", md.Namespace, "name", md.Name)
 	} else if !apierrors.IsNotFound(err) {
 		return false, err
 	}
-	err = r.ZoneClaims.Reader.Get(ctx, client.ObjectKeyFromObject(shadow), &dnsv1alpha1.DNSZone{})
+	err = r.ZoneClaims.Reader.Get(ctx, key, &dnsv1alpha1.DNSZone{})
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
@@ -551,6 +568,35 @@ func (r *DNSZoneReplicator) zoneServed(ctx context.Context, entry dnsv1alpha1.Zo
 		return true, nil
 	}
 	return normalizeDomainName(shadow.Spec.DomainName) == entry.Name, nil
+}
+
+// zoneClaimRetryAfter gives the wait before the next admission attempt for a
+// refused or pending zone. A fresh refusal retries soon so a zone created after
+// a pass is admitted within a minute; a persistent refusal backs off to
+// zoneClaimRetryInterval.
+func zoneClaimRetryAfter(zone *dnsv1alpha1.DNSZone) time.Duration {
+	var elapsed time.Duration
+	if accepted := apimeta.FindStatusCondition(zone.Status.Conditions, CondAccepted); accepted != nil && accepted.Status == metav1.ConditionFalse {
+		elapsed = time.Since(accepted.LastTransitionTime.Time)
+	}
+	delay := zoneClaimFirstRetryInterval
+	for delay < zoneClaimRetryInterval && elapsed >= delay {
+		elapsed -= delay
+		delay *= 2
+	}
+	if delay > zoneClaimRetryInterval {
+		delay = zoneClaimRetryInterval
+	}
+	return delay
+}
+
+// refusedZoneResult gives the schedule and refusal outcome every caller uses
+// when a refused zone is skipped.
+func refusedZoneResult(zone *dnsv1alpha1.DNSZone) (ctrl.Result, bool) {
+	if !zoneRefused(zone) {
+		return ctrl.Result{}, false
+	}
+	return ctrl.Result{RequeueAfter: zoneClaimRetryAfter(zone)}, true
 }
 
 func zoneRefused(zone *dnsv1alpha1.DNSZone) bool {

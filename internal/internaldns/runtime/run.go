@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/flowcontrol"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -825,7 +824,7 @@ func restConfig(path string) (*rest.Config, error) {
 	if !strings.HasPrefix(path, "/") {
 		return nil, fmt.Errorf("kubeconfig path must be absolute: %s", path)
 	}
-	return clientcmd.BuildConfigFromFlags("", path)
+	return reloadingRESTConfig(path)
 }
 
 // applyKubeAPILimit installs one token bucket on the REST config before that

@@ -74,6 +74,9 @@ watch every namespace in each project control plane. New projects are included
 without restarting the service. `projectDiscovery.kubeconfig` authenticates
 discovery and project API access; the process `--kubeconfig` authenticates the
 DNS service project. Generated kubeconfig Secrets use the `value` key.
+A renewed kubeconfig takes effect without a restart: mount its Secret as a
+directory, not with `subPath`, so the new file reaches the running replica. A
+changed server address still needs a restart.
 Unavailable discovery retains active sources and applied DNS configuration.
 Compilation requires the live source project identity to match its worker.
 Admission resolves the authenticated project parent against its live identity,

@@ -12,6 +12,7 @@ import (
 
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	certutil "k8s.io/client-go/util/cert"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
@@ -27,6 +28,7 @@ type kubeconfigTransport struct {
 	checked  time.Time
 	contents []byte
 	current  http.RoundTripper
+	expires  time.Time
 }
 
 // reloadingRESTConfig loads a kubeconfig whose renewed TLS credentials reach
@@ -37,6 +39,7 @@ func reloadingRESTConfig(path string) (*rest.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	kubeconfigCertificates.add(t)
 	config.Wrap(func(http.RoundTripper) http.RoundTripper { return t })
 	return config, nil
 }
@@ -84,6 +87,26 @@ func (t *kubeconfigTransport) load() (*rest.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build kubeconfig transport: %w", err)
 	}
-	t.contents, t.current = contents, current
+	t.contents, t.current, t.expires = contents, current, embeddedCertificateExpiry(config)
 	return config, nil
+}
+
+func (t *kubeconfigTransport) certificateExpiry() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.expires
+}
+
+// embeddedCertificateExpiry is zero without a certificate in the kubeconfig
+// itself. client-go reloads one named as a file and does not say which it uses.
+func embeddedCertificateExpiry(config *rest.Config) time.Time {
+	if len(config.CertData) == 0 {
+		return time.Time{}
+	}
+	certificates, err := certutil.ParseCertsPEM(config.CertData)
+	if err != nil {
+		ctrl.Log.WithName("kubeconfig").Error(err, "client certificate expiry is unknown")
+		return time.Time{}
+	}
+	return certificates[0].NotAfter
 }

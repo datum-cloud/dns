@@ -119,12 +119,17 @@ func (v kubeconfigVolume) write(t *testing.T, name string, contents []byte) {
 
 func (v kubeconfigVolume) issue(t *testing.T, commonName string) {
 	t.Helper()
+	v.write(t, commonName, v.kubeconfig(t, commonName, time.Now().Add(time.Hour)))
+}
+
+func (v kubeconfigVolume) kubeconfig(t *testing.T, commonName string, expires time.Time) []byte {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: commonName},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: expires}
 	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +150,7 @@ func (v kubeconfigVolume) issue(t *testing.T, commonName string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v.write(t, commonName, contents)
+	return contents
 }
 
 func newKubeconfigVolume(t *testing.T, server *httptest.Server) kubeconfigVolume {

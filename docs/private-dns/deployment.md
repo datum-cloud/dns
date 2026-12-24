@@ -548,6 +548,15 @@ The metrics endpoint includes controller-runtime reconciliation metrics and:
   latest successful run.
 - `internal_dns_loop_duration_seconds{loop,region}`: run duration. Broker
   reads are counted but not timed, because they wait for messages.
+- `internal_dns_kubeconfig_certificate_expiration_timestamp_seconds{kubeconfig}`:
+  when the client certificate in use from that kubeconfig path expires. It
+  changes only once a client has switched to a renewed certificate, so a failed
+  reload keeps the old expiry. A client switches on its next request, so one
+  that sends none also keeps it. If several clients load the same path, it is
+  the earliest of their expiries. There is no series for a kubeconfig that
+  signs in without a client certificate or names its certificate as a separate
+  file, or for the platform sign-in of a control plane started without
+  `--kubeconfig`. The broker's client certificate is not included.
 
 Each private zone is published by the replica that holds its ownership lease.
 These metrics show leases moving between replicas:

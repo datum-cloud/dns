@@ -32,8 +32,9 @@ type contextState struct {
 }
 
 type snapshot struct {
-	contexts map[string]*contextState
-	proxies  []*proxy.Proxy
+	listenerHost netip.Addr
+	contexts     map[string]*contextState
+	proxies      []*proxy.Proxy
 }
 
 func (s *snapshot) close() {
@@ -45,6 +46,7 @@ func (s *snapshot) close() {
 type ContextPlugin struct {
 	state       atomic.Pointer[snapshot]
 	identityKey []byte
+	draining    atomic.Bool
 }
 
 func (p *ContextPlugin) Name() string { return "dnscontext" }
@@ -53,7 +55,8 @@ func compile(c Config) (*snapshot, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	s := &snapshot{contexts: map[string]*contextState{}}
+	host, _, _ := net.SplitHostPort(c.ListenAddress)
+	s := &snapshot{listenerHost: netip.MustParseAddr(host).Unmap(), contexts: map[string]*contextState{}}
 	public := s.orderedForward(c.PublicUpstreams)
 	for _, definition := range c.Contexts {
 		state := &contextState{pending: definition.Pending, pendingZones: map[string]bool{}, zoneApexes: map[string]struct{}{}, zones: &file.File{Zones: file.Zones{Z: map[string]*file.Zone{}}}, zoneFiles: map[string]*file.File{}}
@@ -228,6 +231,9 @@ func (p *ContextPlugin) serve(ctx context.Context, w dns.ResponseWriter, r *dns.
 		return outcomeServfailNoState, dns.RcodeServerFailure, nil
 	}
 	if IsReadinessCanary(r) {
+		if p.draining.Load() {
+			return outcomeDraining, dns.RcodeServerFailure, nil
+		}
 		if p.identityKey != nil {
 			if asserted, present := identityDestination(r, p.identityKey); !present || !asserted.IsValid() {
 				return outcomeServfailCanaryIdentity, dns.RcodeServerFailure, nil
@@ -242,6 +248,14 @@ func (p *ContextPlugin) serve(ctx context.Context, w dns.ResponseWriter, r *dns.
 	contextCanary := IsContextReadinessCanary(r)
 	if !contextCanary && (len(r.Question) != 1 || r.Question[0].Qclass != dns.ClassINET) {
 		return outcomeRefusedUnsupported, dns.RcodeRefused, nil
+	}
+	// Withdraw from dnsdist health checks while tenant requests keep flowing.
+	if p.draining.Load() && isBackendProbe(r) {
+		if host, _, ok := localDestination(w); ok {
+			if probeHost, err := netip.ParseAddr(host); err == nil && probeHost.Unmap() == state.listenerHost {
+				return outcomeDraining, dns.RcodeServerFailure, nil
+			}
+		}
 	}
 	host, destination, outcome := p.destination(ctx, w, r)
 	if outcome != "" {
@@ -316,12 +330,8 @@ func (p *ContextPlugin) destination(ctx context.Context, w dns.ResponseWriter, r
 	if selected, ok := ctx.Value(selectedDestinationKey{}).(selectedDestination); ok {
 		return selected.host, selected.destination, ""
 	}
-	destination := w.LocalAddr()
-	if addr, ok := w.RemoteAddr().(interface{ OriginalDestination() net.Addr }); ok {
-		destination = addr.OriginalDestination()
-	}
-	host, _, err := net.SplitHostPort(destination.String())
-	if err != nil {
+	host, destination, ok := localDestination(w)
+	if !ok {
 		return "", nil, outcomeRefusedBadDestination
 	}
 	if p.identityKey != nil {
@@ -338,6 +348,17 @@ func (p *ContextPlugin) destination(ctx context.Context, w dns.ResponseWriter, r
 		}
 	}
 	return host, destination, ""
+}
+
+// localDestination is the address a query was sent to, before any identity
+// it asserts replaces it.
+func localDestination(w dns.ResponseWriter) (string, net.Addr, bool) {
+	destination := w.LocalAddr()
+	if addr, ok := w.RemoteAddr().(interface{ OriginalDestination() net.Addr }); ok {
+		destination = addr.OriginalDestination()
+	}
+	host, _, err := net.SplitHostPort(destination.String())
+	return host, destination, err == nil
 }
 
 func canonicalQueryName(name string) string {
@@ -409,4 +430,22 @@ func (w contextWriter) WriteMsg(message *dns.Msg) error {
 		message.Truncate(int(size))
 	}
 	return w.ResponseWriter.WriteMsg(message)
+}
+
+// dnsdist probes the management address with an unkeyed root SOA.
+// A tenant's keyed root lookup must continue to follow normal routing.
+func isBackendProbe(r *dns.Msg) bool {
+	if r.Opcode != dns.OpcodeQuery || len(r.Question) != 1 || r.Question[0].Name != "." || r.Question[0].Qtype != dns.TypeSOA || r.Question[0].Qclass != dns.ClassINET {
+		return false
+	}
+	for _, rr := range r.Extra {
+		if opt, ok := rr.(*dns.OPT); ok {
+			for _, option := range opt.Option {
+				if option.Option() == IdentityOption {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

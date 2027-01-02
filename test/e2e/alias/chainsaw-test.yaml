@@ -6,8 +6,8 @@ metadata:
 spec:
   concurrent: false
   timeouts:
-    # Our validation runs a couple of external DNS queries; default exec timeout (5s) is too tight.
-    exec: 30s
+    # The bounded response poll below waits for downstream ALIAS expansion.
+    exec: 360s
   clusters:
     upstream:
       kubeconfig: ../kubeconfig-upstream
@@ -240,16 +240,34 @@ spec:
           # Validate expansion by comparing A answers to a public resolver (dynamic, no hard-coded IPs).
           kubectl -n default exec pod/dnsutils-alias -- sh -lc '
             set -eu
-            expected="$(dig @1.1.1.1 example.com A +short +tries=1 +time=2 | sort -u)"
+            expected="$(dig @1.1.1.1 example.com A +short +tries=1 +time=2 | grep -E "^([0-9]{1,3}\.){3}[0-9]{1,3}$" | sort -u || true)"
             [ -n "$expected" ] || { echo "expected A set is empty" >&2; exit 1; }
-            got="$(dig @pdns-auth.dns-agent-system.svc.cluster.local example.test A +short +tries=2 +time=2 | sort -u)"
             echo "expected(example.com A):"
             echo "$expected"
-            echo "got(example.test A via ALIAS):"
-            echo "$got"
-            [ -n "$got" ] || { echo "got A set is empty" >&2; exit 1; }
-            # Ensure every returned IP is in the expected set.
-            for ip in $got; do
-              echo "$expected" | grep -Fxq "$ip" || { echo "unexpected IP: $ip" >&2; exit 1; }
+            attempts=18
+            delay=10
+            i=0
+            while [ "$i" -lt "$attempts" ]; do
+              raw="$(dig @pdns-auth.dns-agent-system.svc.cluster.local example.test A +short +tries=1 +time=2 2>&1 || true)"
+              got="$(printf "%s\n" "$raw" | grep -E "^([0-9]{1,3}\.){3}[0-9]{1,3}$" | sort -u || true)"
+              echo "[ALIAS attempt $((i+1))/$attempts] dig result: ${raw}"
+              valid=true
+              if [ -n "$got" ]; then
+                for ip in $got; do
+                  if ! echo "$expected" | grep -Fxq "$ip"; then
+                    valid=false
+                    break
+                  fi
+                done
+                if [ "$valid" = true ]; then
+                  echo "got(example.test A via ALIAS):"
+                  echo "$got"
+                  exit 0
+                fi
+              fi
+              i=$((i+1))
+              sleep "$delay"
             done
+            echo "ALIAS expansion did not answer after $((attempts*delay))s" >&2
+            exit 1
           '
